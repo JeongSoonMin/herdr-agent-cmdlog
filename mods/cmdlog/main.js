@@ -371,10 +371,24 @@ export default class CmdLog extends View {
   computeView() {
     const ts = terminals();
     const matcher = this.isWindow ? L.terminalMatcher(this.focusedTerminalAddress(), ts) : null;
-    const termScope = Boolean(this.isWindow && this.scope === "terminal" && matcher);
-    let list = L.filterCommands(this.items, { query: this.query, source: this.source });
-    if (termScope) list = list.filter((it) => L.matchesTerminal(it, matcher));
-    return { ts, matcher, termScope, list };
+    // Terminal scope first, then search, then source tab: the source tab counts
+    // always describe exactly the set "All sources" would show right now.
+    const activeScope = this.isWindow && this.scope === "terminal" && matcher ? "terminal" : "all";
+    if (this.scope !== activeScope) this.scope = activeScope;
+    const termScope = activeScope === "terminal";
+    let scoped = L.filterCommands(this.items, { query: this.query, source: "all" });
+    if (termScope) scoped = scoped.filter((it) => L.matchesTerminal(it, matcher));
+    const counts = {};
+    for (const it of scoped) counts[it.source] = (counts[it.source] ?? 0) + 1;
+    // A tab that has no rows under the current scope/search falls back to "All sources"
+    // so a filter change can never leave an empty, unexplained list behind. Only do
+    // this once data has loaded — during the very first refresh every count is 0 and
+    // the user's (or a restore payload's) tab choice must survive until rows arrive.
+    const haveData = this.loaded && this.items.length > 0;
+    const source = this.source !== "all" && haveData && !(counts[this.source] > 0) ? "all" : this.source;
+    if (this.source !== source) this.source = source;
+    const list = source === "all" ? scoped : scoped.filter((it) => it.source === source);
+    return { ts, matcher, termScope, scoped, counts, source, list };
   }
 
   openHistory(focusId) {
@@ -488,11 +502,15 @@ export default class CmdLog extends View {
   // ----------------------------------------------------------------- window
 
   renderChip(t, id, label, active, onClick, tip) {
-    return h_flex().id(id).h(24).px(8).gap(5).flex_none().items_center().rounded(6)
-      .bg(active ? t.selected : t.hover).text_color(active ? t.foreground : t.muted)
-      .text_size(11).font_medium().cursor_pointer()
+    // Selected tabs are solid accent pills; unselected ones are quiet outlined
+    // pills, so the active tab is unmistakable in every theme (selected/hover
+    // theme tokens alone are nearly identical in several custom themes).
+    return h_flex().id(id).h(24).px(9).gap(5).flex_none().items_center().rounded(6).border_1()
+      .when(active, (el) => el.bg(t.accent).border_color(t.accent).text_color(t.solid_foreground).font_semibold())
+      .when(!active, (el) => el.bg(t.raised).border_color(t.border).text_color(t.muted).font_medium()
+        .hover((s) => s.bg(t.hover).border_color(t.input).text_color(t.foreground)))
+      .text_size(11).cursor_pointer()
       .when(Boolean(tip), (el) => el.tooltip(tip))
-      .hover((s) => s.bg(t.selected).text_color(t.foreground))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => { cx.stopPropagation?.(); onClick(_e, cx); })
       .child(label);
@@ -564,14 +582,10 @@ export default class CmdLog extends View {
   renderWindow(t) {
     const mono = settings().font_family ?? "JetBrains Mono";
     const now = Date.now();
-    const { ts, matcher, termScope, list } = this.computeView();
+    const { ts, matcher, termScope, scoped, counts, source, list } = this.computeView();
     const stats = L.summarize(this.items);
     const overlayId = this.p.overlay;
     const close = () => { try { closeOverlay(overlayId); } catch { /* already closed */ } };
-
-    const counts = {};
-    for (const it of this.items) counts[it.source] = (counts[it.source] ?? 0) + 1;
-    const sourceKeys = L.SOURCE_ORDER.filter((s) => (counts[s] ?? 0) > 0 || this.source === s);
 
     const header = h_flex().items_center().gap(8)
       .child(div().text_size(15).font_semibold().child("Agent Commands"))
@@ -597,23 +611,28 @@ export default class CmdLog extends View {
           cx.notify();
         })));
 
-    const chips = [];
-    if (matcher) {
-      chips.push(
-        this.renderChip(t, "cmdlog-scope-all", "All terminals", !termScope, (_e, cx) => { this.scope = "all"; cx.notify(); }, "Show commands from every terminal"),
-        this.renderChip(t, "cmdlog-scope-term", `This terminal (${matcher.address})`, termScope, (_e, cx) => { this.scope = "terminal"; cx.notify(); },
-          `Only commands from the focused ${L.SOURCE_LABELS[matcher.app] ?? matcher.app} terminal`)
-      );
-      chips.push(div().w(1).h(16).flex_none().bg(t.border));
+    // Two single-select tab rows: which terminal, then which agent source.
+    // Counts (and the tabs on offer) follow the active terminal scope + search.
+    const scopeChips = matcher ? [
+      this.renderChip(t, "cmdlog-scope-all", "All terminals", !termScope, (_e, cx) => { this.scope = "all"; cx.notify(); }, "Show commands from every terminal"),
+      this.renderChip(t, "cmdlog-scope-term", `This terminal (${matcher.address})`, termScope, (_e, cx) => { this.scope = "terminal"; cx.notify(); },
+        `Only commands from the focused ${L.SOURCE_LABELS[matcher.app] ?? matcher.app} terminal`),
+    ] : [];
+    const sourceChips = [
+      this.renderChip(t, "cmdlog-src-all", `All sources ${scoped.length}`, source === "all", (_e, cx) => { this.source = "all"; cx.notify(); }, "Show commands from every agent"),
+      ...L.SOURCE_ORDER.filter((s) => (counts[s] ?? 0) > 0 || source === s).map((src) =>
+        this.renderChip(t, `cmdlog-src-${src}`, `${L.SOURCE_LABELS[src] ?? src} ${counts[src]}`, source === src,
+          (_e, cx) => { this.source = src; cx.notify(); }, `Show only ${L.SOURCE_LABELS[src] ?? src} commands`)),
+    ];
+    const chipRows = [];
+    if (scopeChips.length > 0) {
+      chipRows.push(h_flex().gap(6).items_center().flex_wrap()
+        .child(div().w(48).flex_none().text_size(10.5).text_color(t.dim).child("Terminal"))
+        .children(scopeChips));
     }
-    for (const src of sourceKeys) {
-      chips.push(this.renderChip(t, `cmdlog-src-${src}`, `${L.SOURCE_LABELS[src] ?? src} ${counts[src] ?? 0}`, this.source === src,
-        (_e, cx) => {
-          this.source = this.source === src ? "all" : src;
-          cx.notify();
-        }, `Show only ${L.SOURCE_LABELS[src] ?? src} commands`));
-    }
-    const chipRow = h_flex().gap(6).items_center().flex_wrap().children(chips);
+    chipRows.push(h_flex().gap(6).items_center().flex_wrap()
+      .child(div().w(48).flex_none().text_size(10.5).text_color(t.dim).child("Source"))
+      .children(sourceChips));
 
     let body;
     if (!this.loaded) {
@@ -622,7 +641,7 @@ export default class CmdLog extends View {
     } else if (this.items.length === 0) {
       body = v_flex().flex_1().min_h(0).items_center().justify_center().gap(6).px(24)
         .child(div().text_size(13).font_medium().child("No agent shell commands found yet"))
-        .child(div().text_size(11.5).text_color(t.dim).child("OpenCode, Claude Code and Hermes sessions on this computer are scanned read-only."))
+        .child(div().text_size(11.5).text_color(t.dim).child("OpenCode, Claude Code, Hermes and Antigravity sessions on this computer are scanned read-only."))
         .when(this.errors.length > 0, (el) => el
           .child(div().h(6))
           .children(this.errors.map((err) => div().text_size(11).text_color(t.ansi1 ?? t.blocked).child(err))));
@@ -650,7 +669,7 @@ export default class CmdLog extends View {
     const footer = h_flex().flex_none().gap(8).items_center().justify_between().text_size(10.5).text_color(t.dim)
       .child(div().flex_1().min_w(0).truncate()
         .when(this.errors.length > 0, (el) => el.text_color(t.ansi1 ?? t.blocked))
-        .tooltip(this.errors.length > 0 ? this.errors.join("\n") : "Sources: OpenCode, Claude Code, Hermes")
+        .tooltip(this.errors.length > 0 ? this.errors.join("\n") : "Sources: OpenCode, Claude Code, Hermes, Antigravity")
         .child(footerLeft))
       .child(div().flex_none().child(`${list.length} shown · click a command to expand · Esc to close`));
 
@@ -664,7 +683,7 @@ export default class CmdLog extends View {
       })
       .child(header)
       .child(searchRow)
-      .when(chips.length > 0, (el) => el.child(chipRow))
+      .children(chipRows)
       .child(body)
       .child(footer);
   }
