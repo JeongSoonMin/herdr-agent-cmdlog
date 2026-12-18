@@ -3,7 +3,7 @@
   "title": "Agent Commands",
   "overlay": {
     "kind": "window",
-    "key": "cmdlog-history",
+    "key": "agent-cmdlog-history",
     "width": 760,
     "height": 640
   },
@@ -11,8 +11,8 @@
     {
       "title": "Open agent command history",
       "command": "mod.open",
-      "args": { "name": "cmdlog" },
-      "words": "cmdlog commands history shell terminal agent opencode claude hermes antigravity agy 실행 명령어 히스토리 커맨드"
+      "args": { "name": "agent-cmdlog" },
+      "words": "agent-cmdlog cmdlog commands history shell terminal agent opencode claude hermes antigravity agy 실행 명령어 히스토리 커맨드"
     }
   ]
 }

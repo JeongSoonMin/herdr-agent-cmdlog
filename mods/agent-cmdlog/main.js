@@ -1,4 +1,4 @@
-// Agent Commands (cmdlog): a sidebar feed and full history window for shell
+// Agent Commands (agent-cmdlog): a sidebar feed and full history window for shell
 // commands that coding agents ran. Sources: OpenCode (opencode.db), Claude Code
 // (projects/*.jsonl) and Hermes (state.db). Read-only: nothing is modified.
 import * as fs from "fs/promises";
@@ -14,7 +14,7 @@ const TRANSCRIPT_FILES = 12;
 const TRANSCRIPT_DAYS = 14;
 const OUTPUT_CHARS = 1600;
 const DISPLAY_LIMIT = 300;
-const HISTORY_KEY = "cmdlog-history";
+const HISTORY_KEY = "agent-cmdlog-history";
 
 // ------------------------------------------------------------------ loaders
 
@@ -83,7 +83,7 @@ async function scanTranscripts(root, pattern, days, limit) {
 find "$d" -type f -name "$2" -mtime -"$3" 2>/dev/null | while IFS= read -r f; do
   s=$(stat -f '%m %z' "$f" 2>/dev/null || stat -c '%Y %s' "$f" 2>/dev/null) || continue
   printf '%s\\t%s\\n' "$s" "$f"
-done | sort -rn | head -"$4"`, "cmdlog-scan", root, pattern, String(days), String(limit)],
+done | sort -rn | head -"$4"`, "agent-cmdlog-scan", root, pattern, String(days), String(limit)],
         { timeout: 15000 }
       );
       if (r.code !== 0) return [];
@@ -129,7 +129,7 @@ Get-ChildItem -LiteralPath '${root.replace(/'/g, "''")}' -Recurse -Depth 4 -File
 async function statInfo(path) {
   if (await posixSh()) {
     try {
-      const r = await exec("sh", ["-c", 'stat -f "%m %z" "$1" 2>/dev/null || stat -c "%Y %s" "$1" 2>/dev/null', "cmdlog-stat", path], { timeout: 5000 });
+      const r = await exec("sh", ["-c", 'stat -f "%m %z" "$1" 2>/dev/null || stat -c "%Y %s" "$1" 2>/dev/null', "agent-cmdlog-stat", path], { timeout: 5000 });
       if (r.code !== 0) return null;
       const p = (r.stdout ?? "").trim().split(/\s+/);
       return p.length >= 2 && Number.isFinite(Number(p[0])) ? { mtime: Number(p[0]), size: Number(p[1]) } : null;
@@ -396,7 +396,7 @@ export default class CmdLog extends View {
       try {
         result = await loadAll(this.claudeCache, this.agyCache);
       } catch (e) {
-        result = { items: this.items, stats: this.stats, errors: [`cmdlog: ${firstLine(e?.message ?? e)}`], now: Date.now() };
+        result = { items: this.items, stats: this.stats, errors: [`agent-cmdlog: ${firstLine(e?.message ?? e)}`], now: Date.now() };
       }
       this.loading = false;
       this.items = result.items;
@@ -448,7 +448,7 @@ export default class CmdLog extends View {
 
   openHistory(focusId) {
     openOverlay({
-      mod: "cmdlog",
+      mod: "agent-cmdlog",
       kind: "window",
       key: HISTORY_KEY,
       width: 760,
@@ -507,7 +507,7 @@ export default class CmdLog extends View {
     const maxRows = Math.max(2, Math.min(12, Math.floor((height - 34) / 21)));
     const rows = this.items.slice(0, maxRows);
 
-    const header = h_flex().id("cmdlog-head").flex_none().h(26).px(8).mx(8).mt(2).items_center().justify_between()
+    const header = h_flex().id("agent-cmdlog-head").flex_none().h(26).px(8).mx(8).mt(2).items_center().justify_between()
       .text_size(11.5).font_medium().text_color(t.dim).cursor_pointer()
       .hover((s) => s.text_color(t.foreground))
       .tooltip("Agent Commands — click to open the full history window (most recent 300 loaded)")
@@ -518,17 +518,17 @@ export default class CmdLog extends View {
         .child(div().text_size(11).truncate().text_color(this.items.length ? t.muted : t.dim)
           .child(!this.loaded ? "loading…" : stats.total === 0 ? "none yet" : windowSummary(stats))))
       .child(h_flex().gap(2).flex_none().items_center()
-        .child(this.iconButton(t, "cmdlog-refresh", this.loading ? "·" : "↻", "Refresh command history", (_e, cx) => this.refresh(cx)))
-        .child(this.iconButton(t, "cmdlog-open", "↗", "Open the full Agent Commands window", () => this.openHistory(null))));
+        .child(this.iconButton(t, "agent-cmdlog-refresh", this.loading ? "·" : "↻", "Refresh command history", (_e, cx) => this.refresh(cx)))
+        .child(this.iconButton(t, "agent-cmdlog-open", "↗", "Open the full Agent Commands window", () => this.openHistory(null))));
 
     const body = rows.length === 0
       ? v_flex().flex_1().min_h(0).px(14).py(6).justify_center()
           .child(div().text_size(11).text_color(t.dim)
             .child(!this.loaded ? "Loading agent commands…" : this.errors.length ? this.errors[0] : "No agent shell commands found."))
-      : v_flex().id("cmdlog-rows").flex_1().min_h(0).px(8).pb(6).gap(1).overflow_y_scrollbar().mode("hover")
+      : v_flex().id("agent-cmdlog-rows").flex_1().min_h(0).px(8).pb(6).gap(1).overflow_y_scrollbar().mode("hover")
           .children(rows.map((it) => {
             const c = statusColor(t, it.status);
-            return h_flex().id(`cmdlog-row-${L.shortHash(it.id)}`).h(20).flex_none().px(4).gap(6).items_center().rounded(5)
+            return h_flex().id(`agent-cmdlog-row-${L.shortHash(it.id)}`).h(20).flex_none().px(4).gap(6).items_center().rounded(5)
               .hover((s) => s.bg(t.hover)).cursor_pointer()
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
               .on_click((_e, cx) => { cx.stopPropagation?.(); this.openHistory(it.id); })
@@ -541,7 +541,7 @@ export default class CmdLog extends View {
               .child(div().flex_none().text_size(10).text_color(t.dim).child(L.formatAgo(it.ts, Date.now())));
           }));
 
-    return v_flex().id("cmdlog-sidebar").size_full().min_h(0)
+    return v_flex().id("agent-cmdlog-sidebar").size_full().min_h(0)
       .on_size_change((size, cx) => {
         const zoom = settings().zoom || 1;
         const h = Math.round(size.height / zoom);
@@ -579,11 +579,11 @@ export default class CmdLog extends View {
     const outputText = it.output ? L.clipDetail(it.output) : null;
     const started = L.formatDateTime(it.ts);
     let buttons = h_flex().gap(6).items_center().flex_wrap()
-      .child(this.textButton(t, `cmdlog-copy-${L.shortHash(it.id)}`, this.isCopied(it, "command") ? "Copied ✓" : "Copy command", true, "Copy the full command", (_e, cx) => this.copy(cx, it, "command")))
+      .child(this.textButton(t, `agent-cmdlog-copy-${L.shortHash(it.id)}`, this.isCopied(it, "command") ? "Copied ✓" : "Copy command", true, "Copy the full command", (_e, cx) => this.copy(cx, it, "command")))
       .when(Boolean(outputText), (el) => el.child(
-        this.textButton(t, `cmdlog-copyout-${L.shortHash(it.id)}`, this.isCopied(it, "output") ? "Copied ✓" : "Copy output", false, "Copy the captured output", (_e, cx) => this.copy(cx, it, "output"))))
+        this.textButton(t, `agent-cmdlog-copyout-${L.shortHash(it.id)}`, this.isCopied(it, "output") ? "Copied ✓" : "Copy output", false, "Copy the captured output", (_e, cx) => this.copy(cx, it, "output"))))
       .when(Boolean(terminalAddr), (el) => el.child(
-        this.textButton(t, `cmdlog-goto-${L.shortHash(it.id)}`, `Show terminal (${terminalAddr})`, false, `Focus the live ${L.SOURCE_LABELS[it.source] ?? it.source} terminal (${terminalAddr}) for this session`, () => this.openTerminal(terminalAddr))));
+        this.textButton(t, `agent-cmdlog-goto-${L.shortHash(it.id)}`, `Show terminal (${terminalAddr})`, false, `Focus the live ${L.SOURCE_LABELS[it.source] ?? it.source} terminal (${terminalAddr}) for this session`, () => this.openTerminal(terminalAddr))));
     if (it.sid) {
       buttons = buttons.child(div().flex_1().min_w(0));
       buttons = buttons.child(div().text_size(10).text_color(t.dim).truncate().tooltip(it.sid).child(`session ${it.sid}`));
@@ -632,7 +632,7 @@ export default class CmdLog extends View {
         .when(Boolean(it.ts), (el) => el.tooltip(`Started at ${L.formatDateTime(it.ts)} (local time) · ${L.formatAgo(it.ts, now)} ago`))
         .child(L.formatWhen(it.ts, now) || L.formatAgo(it.ts, now)));
 
-    return v_flex().id(`cmdlog-item-${hash}`).flex_none().rounded(8).p(8).gap(5).cursor_pointer()
+    return v_flex().id(`agent-cmdlog-item-${hash}`).flex_none().rounded(8).p(8).gap(5).cursor_pointer()
       .when(expanded, (el) => el.bg(t.surface ?? t.raised).border_1().border_color(t.border))
       .hover((s) => s.bg(expanded ? (t.surface ?? t.raised) : (t.hover ?? t.raised)))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -659,8 +659,8 @@ export default class CmdLog extends View {
       .child(div().text_size(11).text_color(t.muted).truncate()
         .child(!this.loaded ? "loading…" : stats.total === 0 ? "nothing yet" : windowSummary(stats)))
       .child(div().flex_1())
-      .child(this.iconButton(t, "cmdlog-win-refresh", this.loading ? "·" : "↻", "Refresh now", (_e, cx) => this.refresh(cx)))
-      .child(this.iconButton(t, "cmdlog-win-close", "×", "Close (Esc)", () => close()));
+      .child(this.iconButton(t, "agent-cmdlog-win-refresh", this.loading ? "·" : "↻", "Refresh now", (_e, cx) => this.refresh(cx)))
+      .child(this.iconButton(t, "agent-cmdlog-win-close", "×", "Close (Esc)", () => close()));
 
     const searchRow = h_flex().gap(6).items_center()
       .on_mouse_down("left", (_e, cx) => {
@@ -670,7 +670,7 @@ export default class CmdLog extends View {
       .child(Input.new(this.search).h(34).flex_1().min_w(0).px(10).rounded(9).border_1().border_color(t.input)
         .bg(t.background).text_size(12.5).text_color(t.foreground))
       .when(Boolean(this.query) || this.source !== "all" || this.scope !== "all", (el) => el.child(
-        this.textButton(t, "cmdlog-clear-filters", "Clear", false, "Clear search and filters", (_e, cx) => {
+        this.textButton(t, "agent-cmdlog-clear-filters", "Clear", false, "Clear search and filters", (_e, cx) => {
           this.query = "";
           this.source = "all";
           this.scope = "all";
@@ -681,14 +681,14 @@ export default class CmdLog extends View {
     // Two single-select tab rows: which terminal, then which agent source.
     // Counts (and the tabs on offer) follow the active terminal scope + search.
     const scopeChips = matcher ? [
-      this.renderChip(t, "cmdlog-scope-all", "All terminals", !termScope, (_e, cx) => { this.scope = "all"; cx.notify(); }, "Show commands from every terminal"),
-      this.renderChip(t, "cmdlog-scope-term", `This terminal (${matcher.address})`, termScope, (_e, cx) => { this.scope = "terminal"; cx.notify(); },
+      this.renderChip(t, "agent-cmdlog-scope-all", "All terminals", !termScope, (_e, cx) => { this.scope = "all"; cx.notify(); }, "Show commands from every terminal"),
+      this.renderChip(t, "agent-cmdlog-scope-term", `This terminal (${matcher.address})`, termScope, (_e, cx) => { this.scope = "terminal"; cx.notify(); },
         `Only commands from the focused ${L.SOURCE_LABELS[matcher.app] ?? matcher.app} terminal`),
     ] : [];
     const sourceChips = [
-      this.renderChip(t, "cmdlog-src-all", `All sources ${scoped.length}`, source === "all", (_e, cx) => { this.source = "all"; cx.notify(); }, "Show commands from every agent"),
+      this.renderChip(t, "agent-cmdlog-src-all", `All sources ${scoped.length}`, source === "all", (_e, cx) => { this.source = "all"; cx.notify(); }, "Show commands from every agent"),
       ...L.SOURCE_ORDER.filter((s) => (counts[s] ?? 0) > 0 || source === s).map((src) =>
-        this.renderChip(t, `cmdlog-src-${src}`, `${L.SOURCE_LABELS[src] ?? src} ${counts[src]}`, source === src,
+        this.renderChip(t, `agent-cmdlog-src-${src}`, `${L.SOURCE_LABELS[src] ?? src} ${counts[src]}`, source === src,
           (_e, cx) => { this.source = src; cx.notify(); }, `Show only ${L.SOURCE_LABELS[src] ?? src} commands`)),
     ];
     const chipRows = [];
@@ -715,7 +715,7 @@ export default class CmdLog extends View {
     } else if (list.length === 0) {
       body = v_flex().flex_1().min_h(0).items_center().justify_center().gap(8)
         .child(div().text_size(12).text_color(t.dim).child("No commands match these filters."))
-        .child(this.textButton(t, "cmdlog-clear-empty", "Clear filters", false, "Reset search and filters", (_e, cx) => {
+        .child(this.textButton(t, "agent-cmdlog-clear-empty", "Clear filters", false, "Reset search and filters", (_e, cx) => {
           this.query = "";
           this.source = "all";
           this.scope = "all";
@@ -723,7 +723,7 @@ export default class CmdLog extends View {
           cx.notify();
         }));
     } else {
-      body = v_flex().id("cmdlog-list").flex_1().min_h(0).gap(2).overflow_y_scrollbar().mode("hover")
+      body = v_flex().id("agent-cmdlog-list").flex_1().min_h(0).gap(2).overflow_y_scrollbar().mode("hover")
         .track_scroll(this.scroll)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .children(list.map((it) => this.renderRow(t, it, ts, mono, now)));
@@ -740,7 +740,7 @@ export default class CmdLog extends View {
         .child(footerLeft))
       .child(div().flex_none().child(`${list.length} shown · click a command to expand · Esc to close`));
 
-    return v_flex().id("cmdlog-window").track_focus(this.handle).size_full().min_h(0).p(14).gap(10)
+    return v_flex().id("agent-cmdlog-window").track_focus(this.handle).size_full().min_h(0).p(14).gap(10)
       .bg(t.popover).text_color(t.foreground).text_size(12.5)
       .on_key_down((e, cx) => {
         if (e.key === "escape") {

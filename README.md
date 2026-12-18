@@ -8,18 +8,18 @@
 
 Ask your agent inside Herdr:
 
-> Read `~/.config/herdr-app/AGENTS.md`, then install this mod: copy `mods/cmdlog/` from `https://github.com/JeongSoonMin/herdr-agent-cmdlog` into `~/.config/herdr-app/mods/`, add a sidebar block for it in your layout, and verify with `herdr-app check`.
+> Read `~/.config/herdr-app/AGENTS.md`, then install this mod: copy `mods/agent-cmdlog/` from `https://github.com/JeongSoonMin/herdr-agent-cmdlog` into `~/.config/herdr-app/mods/`, add a sidebar block for it in your layout, and verify with `herdr-app check`.
 
 ## Manual Installation
 
-1. Copy `mods/cmdlog/` → `~/.config/herdr-app/mods/`
+1. Copy `mods/agent-cmdlog/` → `~/.config/herdr-app/mods/`
 2. The mod is `place: "none"` — it only appears where a layout mounts it. Add this block to your layout's sidebar (e.g. under the agent list):
 
    ```json
    {
-     "id": "cmdlog",
+     "id": "agent-cmdlog",
      "type": "block",
-     "content": { "mod": "cmdlog" },
+     "content": { "mod": "agent-cmdlog" },
      "size": { "px": 168 },
      "min": 90,
      "max": 360
@@ -27,7 +27,7 @@ Ask your agent inside Herdr:
    ```
 
    The layout reloads as soon as the file is saved. Without a layout block, the command palette entry (*Open agent command history*) still opens the full window.
-3. Verify: `herdr-app check ~/.config/herdr-app/mods/cmdlog`
+3. Verify: `herdr-app check ~/.config/herdr-app/mods/agent-cmdlog`
 
 ## Features
 
@@ -65,10 +65,10 @@ OpenCode and Hermes need the `sqlite3` command-line tool on `PATH` (it ships wit
 
 ## Development
 
-`mods/cmdlog/logic.js` is pure ES module logic (no Herdr or fs imports) — source parsers, merge/filter, terminal matching and formatting are unit-testable with plain Node:
+`mods/agent-cmdlog/logic.js` is pure ES module logic (no Herdr or fs imports) — source parsers, merge/filter, terminal matching and formatting are unit-testable with plain Node:
 
 ```sh
 node --test tests/
 ```
 
-`main.js` holds the gpui-kit View (sidebar feed + window), the loaders (`sqlite3` via `exec`, `sh` scan + `fs.readFile` for Claude and Antigravity transcripts) and the `cx.spawn` refresh loop. After any edit, run `herdr-app check mods/cmdlog` — saving a broken file keeps the previous version running but flags it in `herdr-app status`.
+`main.js` holds the gpui-kit View (sidebar feed + window), the loaders (`sqlite3` via `exec`, the platform-probed `sh`/PowerShell transcript scan + `fs.readFile` for Claude and Antigravity transcripts) and the `cx.spawn` refresh loop. After any edit, run `herdr-app check mods/agent-cmdlog` — saving a broken file keeps the previous version running but flags it in `herdr-app status`.

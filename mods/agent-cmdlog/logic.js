@@ -1,4 +1,4 @@
-// Pure logic for the cmdlog mod: parsing agent shell-tool records from local
+// Pure logic for the agent-cmdlog mod: parsing agent shell-tool records from local
 // transcripts/SQLite rows, filtering, terminal matching and display formatting.
 // No herdr/fs imports here, so everything is unit-testable under plain Node.
 
@@ -468,7 +468,7 @@ function appOf(t) {
 }
 
 /** Does a Herdr-reported agent app (OSC 7501, e.g. "claude-code", "antigravity", "agy")
- *  belong to a cmdlog source key ("opencode" | "claude" | "hermes" | "antigravity")? */
+ *  belong to a agent-cmdlog source key ("opencode" | "claude" | "hermes" | "antigravity")? */
 export function appMatchesSource(app, source) {
   if (!app || !source) return false;
   const a = String(app).toLowerCase();

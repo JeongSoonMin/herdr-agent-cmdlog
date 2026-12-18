@@ -1,4 +1,4 @@
-// Pure-logic tests for cmdlog parsing, filtering, terminal matching and formatting.
+// Pure-logic tests for agent-cmdlog parsing, filtering, terminal matching and formatting.
 // Run: node --test tests/
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -8,7 +8,7 @@ import {
   ageOutRunning, mergeCommands, filterCommands, summarize,
   matchTerminalForItem, terminalMatcher, matchesTerminal, appMatchesSource,
   formatAgo, formatDateTime, formatWhen, formatDuration, clipDetail, oneLine, baseName,
-} from "../mods/cmdlog/logic.js";
+} from "../mods/agent-cmdlog/logic.js";
 
 // ------------------------------------------------------------------ utilities
 
