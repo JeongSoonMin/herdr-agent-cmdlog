@@ -53,14 +53,102 @@ FROM messages m WHERE m.role = 'tool' AND m.tool_name = 'terminal'
 ORDER BY m.id DESC LIMIT ${MAX_HERMES * 2}`;
 }
 
-/** Lists the newest transcript files below $1 as "<mtime> <size>\\t<path>" lines.
- *  An optional metaLine (shell) may print one leading "M\\t<stat>" line. */
-function transcriptScanScript(findExpr, metaLine = "") {
-  return `d="$1"; [ -d "$d" ] || exit 0
-${metaLine}find "$d" -type f ${findExpr} -mtime -${TRANSCRIPT_DAYS} 2>/dev/null | while IFS= read -r f; do
+// The runtime `fs` surface has no stat (and Dirent has no isFile), so recency and
+// cache keys come from one subprocess per refresh: `sh` + find/stat where a POSIX
+// shell exists, a single PowerShell Get-Item sweep on native Windows. Probed once.
+let shAvailable = null;
+async function posixSh() {
+  if (shAvailable === null) {
+    try {
+      const r = await exec("sh", ["-c", "exit 0"], { timeout: 5000 });
+      shAvailable = r.code === 0;
+    } catch {
+      shAvailable = false;
+    }
+  }
+  return shAvailable;
+}
+
+/** "<epoch seconds> <size>\t<path>" lines for the newest `limit` files under `root`
+ *  whose basename matches the shell glob `pattern`, modified within `days` days.
+ *  Empty when the root is missing. Separators in paths are whatever the platform
+ *  reports; callers split on /[\\/]/. */
+async function scanTranscripts(root, pattern, days, limit) {
+  let stdout = "";
+  if (await posixSh()) {
+    try {
+      const r = await exec(
+        "sh",
+        ["-c", `d="$1"; [ -d "$d" ] || exit 0
+find "$d" -type f -name "$2" -mtime -"$3" 2>/dev/null | while IFS= read -r f; do
   s=$(stat -f '%m %z' "$f" 2>/dev/null || stat -c '%Y %s' "$f" 2>/dev/null) || continue
   printf '%s\\t%s\\n' "$s" "$f"
-done | sort -rn | head -${TRANSCRIPT_FILES}`;
+done | sort -rn | head -"$4"`, "cmdlog-scan", root, pattern, String(days), String(limit)],
+        { timeout: 15000 }
+      );
+      if (r.code !== 0) return [];
+      stdout = r.stdout ?? "";
+    } catch {
+      return [];
+    }
+  } else {
+    try {
+      const r = await exec(
+        "powershell",
+        ["-NoProfile", "-Command", `$ErrorActionPreference='SilentlyContinue'
+$cut=(Get-Date).AddDays(-${days})
+Get-ChildItem -LiteralPath '${root.replace(/'/g, "''")}' -Recurse -Depth 4 -File |
+  Where-Object { $_.Name -like '${pattern.replace(/'/g, "''")}' -and $_.LastWriteTime -ge $cut } |
+  Sort-Object LastWriteTime -Descending | Select-Object -First ${limit} |
+  ForEach-Object { '{0} {1}\t{2}' -f [Math]::Floor(($_.LastWriteTimeUtc - [datetime]'1970-01-01').TotalSeconds), $_.Length, $_.FullName }`],
+        { timeout: 15000 }
+      );
+      if (!r || r.code !== 0) return [];
+      stdout = r.stdout ?? "";
+    } catch {
+      return [];
+    }
+  }
+  const found = [];
+  for (const line of stdout.split("\n")) {
+    const tab = line.indexOf("\t");
+    if (tab < 0) continue;
+    const parts = line.slice(0, tab).trim().split(/\s+/);
+    const path = line.slice(tab + 1);
+    if (!path || parts.length < 2) continue;
+    const epoch = Number(parts[0]);
+    const size = Number(parts[1]);
+    if (!Number.isFinite(epoch) || !Number.isFinite(size)) continue;
+    found.push({ path, mtimeMs: epoch * 1000, key: `${epoch * 1000}:${size}` });
+  }
+  found.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return found;
+}
+
+/** {mtime (seconds), size} for one path, or null. Same two-platform strategy. */
+async function statInfo(path) {
+  if (await posixSh()) {
+    try {
+      const r = await exec("sh", ["-c", 'stat -f "%m %z" "$1" 2>/dev/null || stat -c "%Y %s" "$1" 2>/dev/null', "cmdlog-stat", path], { timeout: 5000 });
+      if (r.code !== 0) return null;
+      const p = (r.stdout ?? "").trim().split(/\s+/);
+      return p.length >= 2 && Number.isFinite(Number(p[0])) ? { mtime: Number(p[0]), size: Number(p[1]) } : null;
+    } catch {
+      return null;
+    }
+  }
+  try {
+    const r = await exec(
+      "powershell",
+      ["-NoProfile", "-Command", `$ErrorActionPreference='Stop'; try { $i = Get-Item -LiteralPath '${path.replace(/'/g, "''")}' -Force; Write-Output ([Math]::Floor(($i.LastWriteTimeUtc - [datetime]'1970-01-01').TotalSeconds) + ' ' + $i.Length) } catch { exit 5 }`],
+      { timeout: 10000 }
+    );
+    if (!r || r.code !== 0) return null;
+    const p = (r.stdout ?? "").trim().split(/\s+/);
+    return p.length >= 2 && Number.isFinite(Number(p[0])) ? { mtime: Number(p[0]), size: Number(p[1]) } : null;
+  } catch {
+    return null;
+  }
 }
 
 async function sqliteJson(db, sql) {
@@ -105,28 +193,16 @@ async function loadHermes(now) {
 
 async function loadClaude(cache) {
   const dir = `${home()}/.claude/projects`;
-  let r;
-  try {
-    r = await exec("sh", ["-c", transcriptScanScript("-name '*.jsonl'"), "cmdlog-claude", dir], { timeout: 15000 });
-  } catch {
-    return { items: [], absent: true };
-  }
-  if (r.code !== 0) return { items: [], absent: true };
-  const lines = (r.stdout ?? "").split("\n").map((x) => x.trimEnd()).filter(Boolean);
+  const files = await scanTranscripts(dir, "*.jsonl", TRANSCRIPT_DAYS, TRANSCRIPT_FILES);
   const items = [];
   const seen = new Set();
-  for (const line of lines) {
-    const tab = line.indexOf("\t");
-    if (tab < 0) continue;
-    const parts = line.slice(0, tab).trim().split(/\s+/);
-    const path = line.slice(tab + 1);
-    if (!path) continue;
-    const key = `${parts[0]}:${parts[1]}`;
+  for (const { key, path } of files) {
     let entry = cache.get(path);
     if (!entry || entry.key !== key) {
       try {
         const text = await fs.readFile(path, "utf8");
-        const base = path.split("/").pop().replace(/\.jsonl$/, "");
+        const seg = path.split(/[\\/]/);
+        const base = (seg[seg.length - 1] || "").replace(/\.jsonl$/, "");
         entry = { key, items: L.parseClaudeTranscript(text, { sid: base }) };
       } catch {
         continue;
@@ -137,10 +213,8 @@ async function loadClaude(cache) {
     items.push(...L.ageOutRunning(entry.items));
   }
   for (const p of Array.from(cache.keys())) if (!seen.has(p)) cache.delete(p);
-  return { items: L.mergeCommands([items], 200), absent: lines.length === 0 };
+  return { items: L.mergeCommands([items], 200), absent: files.length === 0 };
 }
-
-const AGY_META_LINE = "m=\"$2\"; [ -f \"$m\" ] && { ms=$(stat -f '%m %z' \"$m\" 2>/dev/null || stat -c '%Y %s' \"$m\" 2>/dev/null); [ -n \"$ms\" ] && printf 'M\\t%s\\n' \"$ms\"; }\n";
 
 /** Titles and workspace folders from agy's conversation_metadata.json, cached by file stat. */
 async function agyMetadata(base, key, cache) {
@@ -166,35 +240,16 @@ async function agyMetadata(base, key, cache) {
 
 async function loadAntigravity(cache) {
   const base = `${home()}/.gemini/antigravity-cli`;
-  const metaPath = `${base}/cache/conversation_metadata.json`;
-  let r;
-  try {
-    r = await exec(
-      "sh",
-      ["-c", transcriptScanScript("-path '*/.system_generated/logs/transcript_full.jsonl'", AGY_META_LINE), "cmdlog-agy", `${base}/brain`, metaPath],
-      { timeout: 15000 }
-    );
-  } catch {
-    return { items: [], absent: true };
-  }
-  if (r.code !== 0) return { items: [], absent: true };
-  const lines = (r.stdout ?? "").split("\n").map((x) => x.trimEnd()).filter(Boolean);
-  let metaKey = "";
-  const files = [];
-  for (const line of lines) {
-    if (line.startsWith("M\t")) { metaKey = line.slice(2).trim(); continue; }
-    const tab = line.indexOf("\t");
-    if (tab < 0) continue;
-    const path = line.slice(tab + 1);
-    if (path) files.push({ key: line.slice(0, tab).trim(), path });
-  }
+  const root = `${base}/brain`;
+  const files = await scanTranscripts(root, "transcript_full.jsonl", TRANSCRIPT_DAYS, TRANSCRIPT_FILES);
   if (files.length === 0) return { items: [], absent: true };
-  const meta = await agyMetadata(base, metaKey, cache);
+  const metaStat = await statInfo(`${base}/cache/conversation_metadata.json`);
+  const meta = await agyMetadata(base, metaStat ? `${metaStat.mtime}:${metaStat.size}` : "", cache);
   const items = [];
   const seen = new Set();
   for (const { key, path } of files) {
-    const parts = path.split("/");
-    const sid = parts.length >= 4 ? parts[parts.length - 4] : null;
+    const seg = path.split(/[\\/]/);
+    const sid = seg.length >= 4 ? seg[seg.length - 4] : null;
     if (!sid) continue;
     let entry = cache.files.get(path);
     if (!entry || entry.key !== key) {

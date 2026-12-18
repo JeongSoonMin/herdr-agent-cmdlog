@@ -47,7 +47,9 @@ Ask your agent inside Herdr:
 | Hermes | `~/.hermes/state.db` (`messages` + `sessions`) | `terminal` | 80 most recent assistant messages containing terminal calls; results joined by `tool_call_id`. Hermes stores no per-call start time, so duration is result time minus assistant message time. |
 | Antigravity (`agy`) | `~/.gemini/antigravity-cli/brain/<conversation>/.system_generated/logs/transcript_full.jsonl` + `cache/conversation_metadata.json` | `run_command` | 12 most recently modified transcripts from the last 14 days. The `GENERIC` steps after each `PLANNER_RESPONSE` tool batch carry exit code, duration and `Command output:`; session title and workspace folder come from `conversation_metadata.json`. |
 
-OpenCode and Hermes need the `sqlite3` command-line tool on `PATH` (it ships with macOS). If it is missing or a database is unreadable, the window shows a red `Sources: …` line in the footer and the other sources keep working.
+OpenCode and Hermes need the `sqlite3` command-line tool on `PATH` (it ships with macOS; on Linux install your distro's `sqlite3` package; on Windows it is not included — install e.g. via `winget install SQLite.SQLite`). If it is missing or a database is unreadable, the window shows a red `Sources: …` line in the footer and the other sources keep working.
+
+**Platforms:** macOS, Linux and Windows. All data paths are the same under the home folder on every OS (OpenCode uses XDG-style paths without a platform branch, Claude Code uses `%USERPROFILE%\.claude` on Windows). Transcript scanning runs `sh` + `stat` where a POSIX shell exists and a single PowerShell sweep on native Windows, so no shell is assumed; only the two SQLite sources need the `sqlite3` CLI above. Hermes/Antigravity simply show as absent where those CLIs are not installed.
 
 ## Notes & Limitations
 
