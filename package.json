@@ -1,5 +1,5 @@
 {
-  "name": "herdr-cmdlog",
+  "name": "herdr-agent-cmdlog",
   "private": true,
   "type": "module",
   "scripts": {

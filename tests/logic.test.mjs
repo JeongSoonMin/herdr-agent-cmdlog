@@ -548,7 +548,7 @@ test("oneLine flattens multiline commands and truncates", () => {
 });
 
 test("baseName returns the last path segment", () => {
-  assert.equal(baseName("/Users/me/jesomi/herdr-cmdlog"), "herdr-cmdlog");
+  assert.equal(baseName("/Users/me/jesomi/herdr-agent-cmdlog"), "herdr-agent-cmdlog");
   assert.equal(baseName("C:\\Users\\me\\repo\\"), "repo");
   assert.equal(baseName("/"), "");
   assert.equal(baseName(""), "");

@@ -1,4 +1,4 @@
-# herdr-cmdlog
+# herdr-agent-cmdlog
 
 **Agent Commands** for [Herdr](https://herdr.dev): a live history of the shell commands your coding agents ran — OpenCode, Claude Code, Hermes and Antigravity (`agy`) — in one sidebar feed and one searchable window, without touching their databases or transcripts.
 
@@ -8,7 +8,7 @@
 
 Ask your agent inside Herdr:
 
-> Read `~/.config/herdr-app/AGENTS.md`, then install this mod: copy `mods/cmdlog/` from `https://github.com/JeongSoonMin/herdr-cmdlog` into `~/.config/herdr-app/mods/`, add a sidebar block for it in your layout, and verify with `herdr-app check`.
+> Read `~/.config/herdr-app/AGENTS.md`, then install this mod: copy `mods/cmdlog/` from `https://github.com/JeongSoonMin/herdr-agent-cmdlog` into `~/.config/herdr-app/mods/`, add a sidebar block for it in your layout, and verify with `herdr-app check`.
 
 ## Manual Installation
 
