@@ -508,11 +508,8 @@ export default class CmdLog extends View {
     const rows = this.items.slice(0, maxRows);
 
     const header = h_flex().id("agent-cmdlog-head").flex_none().h(26).px(8).mx(8).mt(2).items_center().justify_between()
-      .text_size(11.5).font_medium().text_color(t.dim).cursor_pointer()
-      .hover((s) => s.text_color(t.foreground))
-      .tooltip("Agent Commands — click to open the full history window (most recent 300 loaded)")
-      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-      .on_click((_e, cx) => { cx.stopPropagation?.(); this.openHistory(null); })
+      .text_size(11.5).font_medium().text_color(t.dim)
+      .tooltip("Agent Commands — the ↗ button opens the full history window (most recent 300 loaded)")
       .child(h_flex().gap(6).min_w(0).items_center()
         .child("Commands")
         .child(div().text_size(11).truncate().text_color(this.items.length ? t.muted : t.dim)
@@ -529,9 +526,6 @@ export default class CmdLog extends View {
           .children(rows.map((it) => {
             const c = statusColor(t, it.status);
             return h_flex().id(`agent-cmdlog-row-${L.shortHash(it.id)}`).h(20).flex_none().px(4).gap(6).items_center().rounded(5)
-              .hover((s) => s.bg(t.hover)).cursor_pointer()
-              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-              .on_click((_e, cx) => { cx.stopPropagation?.(); this.openHistory(it.id); })
               .tooltip(`${[L.formatDateTime(it.ts), `${L.SOURCE_LABELS[it.source] ?? it.source}${it.dir ? " · " + it.dir : ""}`].filter(Boolean).join(" · ")}\n${it.command}`)
               .child(div().w(6).h(6).flex_none().rounded(3).bg(c)
                 .when(it.status === "running", (el) => el.loop("opacity", { from: 0.35, to: 1, period: 900 })))
