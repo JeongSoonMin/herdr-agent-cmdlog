@@ -477,7 +477,7 @@ export default class CmdLog extends View {
               .hover((s) => s.bg(t.hover)).cursor_pointer()
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
               .on_click((_e, cx) => { cx.stopPropagation?.(); this.openHistory(it.id); })
-              .tooltip(`${L.SOURCE_LABELS[it.source] ?? it.source}${it.dir ? " · " + it.dir : ""}\n${it.command}`)
+              .tooltip(`${[L.formatDateTime(it.ts), `${L.SOURCE_LABELS[it.source] ?? it.source}${it.dir ? " · " + it.dir : ""}`].filter(Boolean).join(" · ")}\n${it.command}`)
               .child(div().w(6).h(6).flex_none().rounded(3).bg(c)
                 .when(it.status === "running", (el) => el.loop("opacity", { from: 0.35, to: 1, period: 900 })))
               .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(10.5)
@@ -517,25 +517,35 @@ export default class CmdLog extends View {
   }
 
   renderDetail(t, it, mono, terminalAddr) {
-    const commandText = it.command.length > 4000 ? it.command.slice(0, 4000) + "\n… (truncated — Copy command copies all of it)" : it.command;
-    const outputText = it.output ? L.clipTail(it.output, 1200) : null;
+    const cmdCap = 1000;
+    const commandText = it.command.length > cmdCap ? it.command.slice(0, cmdCap) + "\n… (truncated — Copy command copies all of it)" : it.command;
+    // Keep the expanded box short enough that the action row (Copy command,
+    // Show terminal) stays inside the 640 px window even with a noisy output.
+    const outputText = it.output ? L.clipDetail(it.output) : null;
+    const started = L.formatDateTime(it.ts);
     let buttons = h_flex().gap(6).items_center().flex_wrap()
       .child(this.textButton(t, `cmdlog-copy-${L.shortHash(it.id)}`, this.isCopied(it, "command") ? "Copied ✓" : "Copy command", true, "Copy the full command", (_e, cx) => this.copy(cx, it, "command")))
       .when(Boolean(outputText), (el) => el.child(
         this.textButton(t, `cmdlog-copyout-${L.shortHash(it.id)}`, this.isCopied(it, "output") ? "Copied ✓" : "Copy output", false, "Copy the captured output", (_e, cx) => this.copy(cx, it, "output"))))
       .when(Boolean(terminalAddr), (el) => el.child(
-        this.textButton(t, `cmdlog-goto-${L.shortHash(it.id)}`, `Show terminal (${terminalAddr})`, false, "Focus the live agent terminal for this session", () => this.openTerminal(terminalAddr))));
+        this.textButton(t, `cmdlog-goto-${L.shortHash(it.id)}`, `Show terminal (${terminalAddr})`, false, `Focus the live ${L.SOURCE_LABELS[it.source] ?? it.source} terminal (${terminalAddr}) for this session`, () => this.openTerminal(terminalAddr))));
     if (it.sid) {
       buttons = buttons.child(div().flex_1().min_w(0));
       buttons = buttons.child(div().text_size(10).text_color(t.dim).truncate().tooltip(it.sid).child(`session ${it.sid}`));
     }
     return v_flex().pl(15).pt(2).gap(8)
       .child(v_flex().rounded(8).bg(t.background).border_1().border_color(t.border).p(9).gap(6)
-        .child(div().text_size(10).font_medium().text_color(t.dim).child("COMMAND"))
+        .child(h_flex().items_center().justify_between().gap(8)
+          .child(div().text_size(10).font_medium().text_color(t.dim).child("COMMAND"))
+          .when(Boolean(started), (el) => el.child(div().flex_none().text_size(10).text_color(t.dim)
+            .tooltip(`Started at ${started} (local time) · ${L.formatAgo(it.ts, Date.now())} ago`)
+            .child(`Started ${started}`))))
         .child(div().font_family(mono).text_size(11.5).line_height(1.45).text_color(t.foreground).child(commandText))
         .when(Boolean(outputText), (el) => el
           .child(div().h(1).w_full().bg(t.border))
-          .child(div().text_size(10).font_medium().text_color(t.dim).child("OUTPUT (tail)"))
+          .child(div().text_size(10).font_medium().text_color(t.dim)
+            .tooltip("Last few lines — Copy output copies the full captured tail")
+            .child(`OUTPUT (tail · ${it.output.length} chars captured)`))
           .child(div().font_family(mono).text_size(10.5).line_height(1.4).text_color(t.muted ?? t.foreground).child(outputText))))
       .child(buttons);
   }
@@ -563,7 +573,9 @@ export default class CmdLog extends View {
       .when(Boolean(badge), (el) => el.child(div().flex_none().font_medium().text_color(c).child(badge)))
       .when(Boolean(it.durationMs != null), (el) => el.child(div().flex_none().text_color(t.dim).child(L.formatDuration(it.durationMs))))
       .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(metaTitle))
-      .child(div().flex_none().text_color(t.dim).child(L.formatAgo(it.ts, now)));
+      .child(div().flex_none().text_color(t.dim)
+        .when(Boolean(it.ts), (el) => el.tooltip(`Started at ${L.formatDateTime(it.ts)} (local time) · ${L.formatAgo(it.ts, now)} ago`))
+        .child(L.formatWhen(it.ts, now) || L.formatAgo(it.ts, now)));
 
     return v_flex().id(`cmdlog-item-${hash}`).flex_none().rounded(8).p(8).gap(5).cursor_pointer()
       .when(expanded, (el) => el.bg(t.surface ?? t.raised).border_1().border_color(t.border))

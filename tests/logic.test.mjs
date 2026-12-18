@@ -6,8 +6,8 @@ import {
   stripAnsi, normalizeTs, cleanOutput, clipTail, shortHash,
   parseOpenCodeRows, parseHermesRows, parseClaudeTranscript, parseAgyTranscript, fileUriToPath,
   ageOutRunning, mergeCommands, filterCommands, summarize,
-  matchTerminalForItem, terminalMatcher, matchesTerminal,
-  formatAgo, formatDuration, oneLine, baseName,
+  matchTerminalForItem, terminalMatcher, matchesTerminal, appMatchesSource,
+  formatAgo, formatDateTime, formatWhen, formatDuration, clipDetail, oneLine, baseName,
 } from "../mods/cmdlog/logic.js";
 
 // ------------------------------------------------------------------ utilities
@@ -424,6 +424,51 @@ test("matchTerminalForItem prefers live records, falls back to OpenCode title+cw
   assert.equal(matchTerminalForItem({ ...sampleItems[0], sid: "ses_1" }, [{ address: "t0", state: "finished", records: { ses_1: {} } }]), null);
 });
 
+test("matchTerminalForItem falls back to folder for Hermes, Antigravity and Claude terminals", () => {
+  const list = [
+    { address: "t5k", state: "live", cwd: "/Users/me/app", report: { app: "hermes", state: "idle" }, records: {} },
+    { address: "t5p", state: "live", cwd: "/Users/me/app", report: { app: "antigravity", state: "done" }, records: {} },
+    { address: "t5c", state: "live", cwd: "/Users/me/app", report: { app: "claude-code", state: "idle" }, records: {} },
+    { address: "t9", state: "live", cwd: "/Users/me/app", report: { app: "zsh", state: "idle" } },
+  ];
+  assert.equal(matchTerminalForItem({ source: "hermes", sid: "s1", dir: "/Users/me/app" }, list), "t5k");
+  assert.equal(matchTerminalForItem({ source: "antigravity", sid: "u1", dir: "/Users/me/app" }, list), "t5p");
+  assert.equal(matchTerminalForItem({ source: "claude", sid: "u2", dir: "/Users/me/app" }, list), "t5c");
+  // folder mismatch or missing folder -> no button
+  assert.equal(matchTerminalForItem({ source: "hermes", sid: "s1", dir: "/Users/me/other" }, list), null);
+  assert.equal(matchTerminalForItem({ source: "antigravity", sid: "u1", dir: null }, list), null);
+  // two Hermes terminals in the same folder is ambiguous -> no button
+  const dup = [...list, { address: "t5m", state: "live", cwd: "/Users/me/app", report: { app: "hermes", state: "idle" }, records: {} }];
+  assert.equal(matchTerminalForItem({ source: "hermes", sid: "s1", dir: "/Users/me/app" }, dup), null);
+  // OpenCode still never falls back to folder alone (an old session in the same folder must not jump to the live one)
+  assert.equal(matchTerminalForItem(
+    { source: "opencode", sid: "ses_old", title: "Old task", dir: "/Users/me/app" },
+    [{ address: "t50", state: "live", cwd: "/Users/me/app", report: { app: "opencode", title: "New task" }, records: {} }]
+  ), null);
+  // app aliases
+  assert.equal(appMatchesSource("claude-code", "claude"), true);
+  assert.equal(appMatchesSource("agy", "antigravity"), true);
+  assert.equal(appMatchesSource("antigravity-cli", "antigravity"), true);
+  assert.equal(appMatchesSource("zsh", "hermes"), false);
+  assert.equal(appMatchesSource(null, "hermes"), false);
+});
+
+test("terminalMatcher + matchesTerminal match Antigravity and Claude terminals by folder", () => {
+  const list = [
+    { address: "t5p", state: "live", cwd: "/Users/me/app", report: { app: "antigravity", state: "done" }, records: {} },
+    { address: "t5c", state: "live", cwd: "/Users/me/repo", report: { app: "claude-code", state: "idle" }, records: {} },
+  ];
+  const ma = terminalMatcher("t5p", list);
+  assert.equal(ma.app, "antigravity");
+  assert.equal(matchesTerminal({ source: "antigravity", sid: "u1", dir: "/Users/me/app" }, ma), true);
+  assert.equal(matchesTerminal({ source: "antigravity", sid: "u1", dir: "/Users/me/other" }, ma), false);
+  assert.equal(matchesTerminal({ source: "hermes", sid: "s1", dir: "/Users/me/app" }, ma), false);
+  const mc = terminalMatcher("t5c", list);
+  assert.equal(mc.app, "claude-code");
+  assert.equal(matchesTerminal({ source: "claude", sid: "u2", dir: "/Users/me/repo" }, mc), true);
+  assert.equal(matchesTerminal({ source: "claude", sid: "u2", dir: "/Users/me/app" }, mc), false);
+});
+
 test("terminalMatcher + matchesTerminal implement 'This terminal' filtering", () => {
   const m51 = terminalMatcher("t51", termList);
   assert.equal(m51.address, "t51");
@@ -458,6 +503,31 @@ test("formatAgo buckets seconds, minutes, hours and days", () => {
   assert.equal(formatAgo(now - 3 * 3600_000, now), "3h");
   assert.equal(formatAgo(now - 2 * 86400_000, now), "2d");
   assert.equal(formatAgo(0, now), "");
+});
+
+test("formatDateTime and formatWhen render local wall-clock time", () => {
+  const ts = new Date(2026, 11, 18, 20, 50, 7).getTime(); // local 2026-12-18 20:50:07
+  assert.equal(formatDateTime(ts), "2026-12-18 20:50:07");
+  assert.equal(formatDateTime(0), "");
+  assert.equal(formatDateTime(null), "");
+  assert.equal(formatDateTime("bad"), "");
+  const today = new Date(2026, 11, 18, 23, 59, 0).getTime();
+  assert.equal(formatWhen(ts, today), "20:50:07");
+  const nextDay = new Date(2026, 11, 19, 0, 5, 0).getTime();
+  assert.equal(formatWhen(ts, nextDay), "12-18 20:50");
+  const nextYear = new Date(2027, 0, 2, 9, 0, 0).getTime();
+  assert.equal(formatWhen(ts, nextYear), "2026-12-18 20:50");
+  assert.equal(formatWhen(0, today), "");
+  assert.equal(formatWhen(null, today), "");
+});
+
+test("clipDetail keeps the last lines and characters of output", () => {
+  assert.equal(clipDetail("a\nb\nc"), "a\nb\nc");
+  assert.equal(clipDetail("1\n2\n3\n4", 2), "… 3\n4");
+  assert.equal(clipDetail("abcdefghij", 5, 4), "… ghij");
+  assert.equal(clipDetail("a".repeat(30), 5, 10), "… " + "a".repeat(10));
+  assert.equal(clipDetail(""), "");
+  assert.equal(clipDetail(null), "");
 });
 
 test("formatDuration renders ms, seconds, minutes and hours", () => {

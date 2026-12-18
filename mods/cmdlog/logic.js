@@ -451,7 +451,32 @@ function appOf(t) {
   return low;
 }
 
-/** Address of the live terminal running the agent session this command came from, or null. */
+/** Does a Herdr-reported agent app (OSC 7501, e.g. "claude-code", "antigravity", "agy")
+ *  belong to a cmdlog source key ("opencode" | "claude" | "hermes" | "antigravity")? */
+export function appMatchesSource(app, source) {
+  if (!app || !source) return false;
+  const a = String(app).toLowerCase();
+  if (source === "claude") return a === "claude" || a === "claude-code" || a === "claude code";
+  if (source === "antigravity") return a === "antigravity" || a === "agy" || a === "antigravity-cli";
+  return a === String(source).toLowerCase();
+}
+
+/** Addresses of live terminals running the item's agent in the item's folder. */
+function sameFolderTerminals(item, list) {
+  if (!item || !item.dir) return [];
+  const out = [];
+  for (const t of list) {
+    if (!isLive(t)) continue;
+    if (!appMatchesSource(appOf(t), item.source)) continue;
+    if (t.cwd === item.dir) out.push(t.address);
+  }
+  return out;
+}
+
+/** Address of the live terminal running the agent session this command came from, or null.
+ *  OpenCode records its session id (or at least its title + folder) in Herdr. Hermes,
+ *  Antigravity and Claude Code terminals report neither, so they fall back to the agent's
+ *  folder — only when exactly one live terminal of that agent works there. */
 export function matchTerminalForItem(item, terminalsList) {
   if (!item) return null;
   const list = Array.isArray(terminalsList) ? terminalsList : [];
@@ -466,6 +491,10 @@ export function matchTerminalForItem(item, terminalsList) {
       const rt = t.report && t.report.title;
       if (rt === item.title && (!t.cwd || !item.dir || t.cwd === item.dir)) return t.address;
     }
+  }
+  if (item.source !== "opencode") {
+    const same = sameFolderTerminals(item, list);
+    if (same.length === 1) return same[0];
   }
   return null;
 }
@@ -495,8 +524,8 @@ export function matchesTerminal(item, matcher) {
       return !matcher.cwd || !item.dir || matcher.cwd === item.dir;
     }
   }
-  if (item.source === "hermes" && matcher.app === "hermes") {
-    // Hermes doesn't report a transcript id to Herdr; fall back to the folder.
+  if (item.source !== "opencode" && appMatchesSource(matcher.app, item.source)) {
+    // Hermes, Antigravity and Claude Code don't report a transcript id to Herdr; fall back to the folder.
     if (matcher.cwd && item.dir && matcher.cwd === item.dir) return true;
   }
   return false;
@@ -512,6 +541,53 @@ export function formatAgo(ts, now = Date.now()) {
   if (d < 3600000) return `${Math.floor(d / 60000)}m`;
   if (d < 86400000) return `${Math.floor(d / 3600000)}h`;
   return `${Math.floor(d / 86400000)}d`;
+}
+
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+/** Full local execution time: "2026-12-18 20:50:12" ("" for a missing/invalid timestamp). */
+export function formatDateTime(ts) {
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  const d = new Date(n);
+  if (Number.isNaN(d.getTime())) return "";
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+/** Compact local start time for row meta lines: "20:50:12" today, "12-16 23:28" this
+ *  year, "2025-12-16 23:28" for older rows (seconds are dropped past today). */
+export function formatWhen(ts, now = Date.now()) {
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  const d = new Date(n);
+  if (Number.isNaN(d.getTime())) return "";
+  const cur = new Date(now);
+  const clock = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  if (d.getFullYear() === cur.getFullYear() && d.getMonth() === cur.getMonth() && d.getDate() === cur.getDate()) return clock;
+  const day = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  if (d.getFullYear() === cur.getFullYear()) return day;
+  return `${d.getFullYear()}-${day}`;
+}
+
+/** Tail of captured output for the expanded detail box: keep the last `maxLines`
+ *  lines and at most `maxChars` characters so the action buttons stay on screen.
+ *  The full captured tail (up to 1,600 chars) is what "Copy output" copies. */
+export function clipDetail(text, maxLines = 7, maxChars = 600) {
+  const lines = String(text ?? "").split("\n");
+  let cut = false;
+  let kept = lines;
+  if (lines.length > maxLines) {
+    kept = lines.slice(-maxLines);
+    cut = true;
+  }
+  let out = kept.join("\n");
+  if (out.length > maxChars) {
+    out = out.slice(-maxChars);
+    cut = true;
+  }
+  return cut ? `… ${out}` : out;
 }
 
 export function formatDuration(ms) {
