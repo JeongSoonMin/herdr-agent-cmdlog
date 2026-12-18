@@ -1,0 +1,70 @@
+# herdr-cmdlog
+
+**Agent Commands** for [Herdr](https://herdr.dev): a live history of the shell commands your coding agents ran — OpenCode, Claude Code and Hermes — in one sidebar feed and one searchable window, without touching their databases or transcripts.
+
+![Agent Commands window and sidebar block](preview.png)
+
+## Quick Install (via Herdr Agent)
+
+Ask your agent inside Herdr:
+
+> Read `~/.config/herdr-app/AGENTS.md`, then install this mod: copy `mods/cmdlog/` from `https://github.com/JeongSoonMin/herdr-cmdlog` into `~/.config/herdr-app/mods/`, add a sidebar block for it in your layout, and verify with `herdr-app check`.
+
+## Manual Installation
+
+1. Copy `mods/cmdlog/` → `~/.config/herdr-app/mods/`
+2. The mod is `place: "none"` — it only appears where a layout mounts it. Add this block to your layout's sidebar (e.g. under the agent list):
+
+   ```json
+   {
+     "id": "cmdlog",
+     "type": "block",
+     "content": { "mod": "cmdlog" },
+     "size": { "px": 168 },
+     "min": 90,
+     "max": 360
+   }
+   ```
+
+   The layout reloads as soon as the file is saved. Without a layout block, the command palette entry (*Open agent command history*) still opens the full window.
+3. Verify: `herdr-app check ~/.config/herdr-app/mods/cmdlog`
+
+## Features
+
+- **Three agent sources, one timeline.** Every command tool call — command, exit code, duration, captured output tail, project folder, session title and source — merged newest first and refreshed every 3 s.
+- **Sidebar block (~168 px).** Header `Commands` + summary (`241 recent · 1 running · 10 failed`), refresh and open buttons, then as many recent one-line rows as fit (2–12 depending on block height). Clicking a row opens the full window with that command expanded and scrolled into view.
+- **Full window (760×640).** Search box (matches command, folder, session title, description and source; space-separated tokens are AND-ed), scope chips (`All terminals` / `This terminal (t51)` when an agent terminal is focused), and source chips with live counts (`OpenCode 150`, `Hermes 91`, `Claude Code …`). Click a row to expand: full command in monospace, captured output tail, **Copy command**, **Copy output**, **Show terminal (t51)** and the session id.
+- **Jump back to the terminal.** Rows whose session is still live in Herdr get a `Show terminal` button that closes the window and focuses that pane (`pane.focus`). Matching uses Herdr's terminal records (session id), then the OpenCode window title + folder, then the folder for Hermes.
+- **Status at a glance.** Green dot + `exit 0`, red dot + `exit 2` (or `error` when no code was reported), pulsing amber dot + `running`, grey for stale calls with no result. A failed command's one-line text is tinted red.
+- **Strictly read-only.** OpenCode and Hermes SQLite files are opened with `sqlite3 -readonly`; Claude Code transcripts are only read. Nothing is written anywhere, and a missing source is silently skipped.
+
+## Sources
+
+| Source | Where it reads | Tool calls matched | Notes |
+|---|---|---|---|
+| OpenCode | `~/.local/share/opencode/opencode.db` (`session_part` + `session_v2`) | `shell`, `bash` | 150 most recent calls; exit code, duration and output tail come from the tool state JSON. |
+| Claude Code | `~/.claude/projects/*/*.jsonl` | `Bash` | Files modified in the last 14 days, 12 most recently modified; `tool_use` blocks paired with `tool_result` by id. Title from `custom-title` / `agent-name` lines. |
+| Hermes | `~/.hermes/state.db` (`messages` + `sessions`) | `terminal` | 80 most recent assistant messages containing terminal calls; results joined by `tool_call_id`. Hermes stores no per-call start time, so duration is result time minus assistant message time. |
+
+OpenCode and Hermes need the `sqlite3` command-line tool on `PATH` (it ships with macOS). If it is missing or a database is unreadable, the window shows a red `Sources: …` line in the footer and the other sources keep working.
+
+## Notes & Limitations
+
+- **Read-only, local only.** Works for agent sessions stored on this computer under the current user's home folder. Remote-machine sessions are not fetched until Herdr mirrors their files locally.
+- **Claude Code coverage varies by version.** Current Claude Code keeps `Bash` calls in its JSONL transcripts; this was verified with unit-test fixtures because this machine's transcripts predate shell tool calls. Other Claude tools (`Read`, `Edit`, `Write`, …) are ignored.
+- **Only shell tools.** Hermes `execute_code`, Claude background tasks and OpenCode non-shell tools are not listed. Hidden reasoning, prompts and messages are never read into the UI.
+- **`running` is a heuristic for Hermes and Claude.** A tool call with no result yet shows as `running` for 15 minutes after it was issued, then flips to `unknown` — the transcript formats do not record completion of dangling calls.
+- **History depth is capped.** 150 OpenCode calls + 80 Hermes messages + up to 12 Claude files, merged and limited to the newest 300 rows. Older commands are still in the databases if you need them.
+- **Output is a tail.** Up to 1,600 characters of stripped output are kept per call (ANSI escapes removed); the detail box shows up to 1,200. Use the terminal itself for full logs.
+- **Polls only while mounted.** The sidebar block and every open window each poll every 3 s; a hidden window pauses. There is no background daemon and no data is stored by the mod.
+- **`This terminal` needs a focused agent terminal.** When the focused pane is a plain shell, the scope chips stay hidden and the list shows all terminals.
+
+## Development
+
+`mods/cmdlog/logic.js` is pure ES module logic (no Herdr or fs imports) — source parsers, merge/filter, terminal matching and formatting are unit-testable with plain Node:
+
+```sh
+node --test tests/
+```
+
+`main.js` holds the gpui-kit View (sidebar feed + window), the loaders (`sqlite3` via `exec`, `sh` scan + `fs.readFile` for Claude transcripts) and the `cx.spawn` refresh loop. After any edit, run `herdr-app check mods/cmdlog` — saving a broken file keeps the previous version running but flags it in `herdr-app status`.

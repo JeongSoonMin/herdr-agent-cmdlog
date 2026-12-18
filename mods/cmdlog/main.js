@@ -1,0 +1,589 @@
+// Agent Commands (cmdlog): a sidebar feed and full history window for shell
+// commands that coding agents ran. Sources: OpenCode (opencode.db), Claude Code
+// (projects/*.jsonl) and Hermes (state.db). Read-only: nothing is modified.
+import * as fs from "fs/promises";
+import { View, div } from "gpui-kit";
+import { h_flex, v_flex, InputState, Input, ScrollHandle } from "gpui-base";
+import { agents, checking, closeOverlay, exec, focused, home, openOverlay, props, run, settings, terminals, theme, window } from "herdr";
+import * as L from "./logic.js";
+
+const POLL_MS = 3000;
+const MAX_OPENCODE = 150;
+const MAX_HERMES = 80;
+const MAX_CLAUDE_FILES = 12;
+const MAX_CLAUDE_DAYS = 14;
+const OUTPUT_CHARS = 1600;
+const DISPLAY_LIMIT = 300;
+const HISTORY_KEY = "cmdlog-history";
+
+// ------------------------------------------------------------------ loaders
+
+function firstLine(s) {
+  return String(s ?? "").trim().split("\n")[0];
+}
+
+function openCodeSql() {
+  return `SELECT p.message_id || ':' || p.ordinal AS pid, p.session_id AS sid, p.time_created AS ts,
+  json_extract(p.data,'$.state.status') AS status,
+  json_extract(p.data,'$.state.metadata.status') AS meta,
+  json_extract(p.data,'$.state.input.command') AS cmd,
+  json_extract(p.data,'$.state.metadata.exit') AS exit,
+  json_extract(p.data,'$.time.ran') AS ran,
+  json_extract(p.data,'$.time.completed') AS done,
+  substr(COALESCE(json_extract(p.data,'$.state.content[0].text'), json_extract(p.data,'$.state.output')), -${OUTPUT_CHARS}) AS out,
+  s.title AS title, s.directory AS dir
+FROM session_part p JOIN session_v2 s ON s.id = p.session_id
+WHERE json_extract(p.data,'$.type') = 'tool'
+  AND json_extract(p.data,'$.name') IN ('shell','bash')
+ORDER BY p.time_created DESC LIMIT ${MAX_OPENCODE}`;
+}
+
+function hermesCallsSql() {
+  return `SELECT m.session_id AS sid, m.timestamp AS ts, m.tool_calls AS calls, s.cwd AS dir, s.display_name AS name
+FROM messages m LEFT JOIN sessions s ON s.id = m.session_id
+WHERE m.role = 'assistant' AND m.tool_calls LIKE '%terminal%'
+ORDER BY m.id DESC LIMIT ${MAX_HERMES}`;
+}
+
+function hermesResultsSql() {
+  return `SELECT m.tool_call_id AS cid, m.timestamp AS ts,
+  CASE WHEN json_valid(m.content) THEN json_extract(m.content, '$.exit_code') ELSE NULL END AS exit,
+  CASE WHEN json_valid(m.content) THEN substr(json_extract(m.content, '$.output'), -${OUTPUT_CHARS}) ELSE substr(m.content, -${OUTPUT_CHARS}) END AS out
+FROM messages m WHERE m.role = 'tool' AND m.tool_name = 'terminal'
+ORDER BY m.id DESC LIMIT ${MAX_HERMES * 2}`;
+}
+
+function claudeScanScript() {
+  return `d="$1"; [ -d "$d" ] || exit 0
+find "$d" -type f -name '*.jsonl' -mtime -${MAX_CLAUDE_DAYS} 2>/dev/null | while IFS= read -r f; do
+  s=$(stat -f '%m %z' "$f" 2>/dev/null || stat -c '%Y %s' "$f" 2>/dev/null) || continue
+  printf '%s\\t%s\\n' "$s" "$f"
+done | sort -rn | head -${MAX_CLAUDE_FILES}`;
+}
+
+async function sqliteJson(db, sql) {
+  let r;
+  try {
+    r = await exec("sqlite3", ["-readonly", "-json", "-cmd", ".timeout 1500", db, sql], { timeout: 15000 });
+  } catch (e) {
+    const msg = String(e?.message ?? e ?? "sqlite3 failed");
+    if (/sqlite3|ENOENT|not found|no such file/i.test(msg)) throw new Error("sqlite3 CLI is not available");
+    throw new Error(firstLine(msg));
+  }
+  if (r.code !== 0) {
+    const msg = firstLine(r.stderr) || firstLine(r.stdout) || `sqlite3 exited ${r.code}`;
+    if (/unable to open database file/i.test(msg)) return null; // store absent on this machine
+    throw new Error(msg.replace(/^Error:\s*/i, ""));
+  }
+  const text = (r.stdout ?? "").trim();
+  if (!text) return [];
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error("sqlite3 returned unreadable JSON");
+  }
+}
+
+async function loadOpenCode() {
+  const db = `${home()}/.local/share/opencode/opencode.db`;
+  const rows = await sqliteJson(db, openCodeSql());
+  if (!rows) return { items: [], absent: true };
+  return { items: L.parseOpenCodeRows(rows), absent: false };
+}
+
+async function loadHermes(now) {
+  const db = `${home()}/.hermes/state.db`;
+  const [calls, results] = await Promise.all([
+    sqliteJson(db, hermesCallsSql()),
+    sqliteJson(db, hermesResultsSql()),
+  ]);
+  if (!calls) return { items: [], absent: true };
+  return { items: L.parseHermesRows(calls, results ?? [], now), absent: false };
+}
+
+async function loadClaude(cache) {
+  const dir = `${home()}/.claude/projects`;
+  let r;
+  try {
+    r = await exec("sh", ["-c", claudeScanScript(), "cmdlog-claude", dir], { timeout: 15000 });
+  } catch {
+    return { items: [], absent: true };
+  }
+  if (r.code !== 0) return { items: [], absent: true };
+  const lines = (r.stdout ?? "").split("\n").map((x) => x.trimEnd()).filter(Boolean);
+  const items = [];
+  const seen = new Set();
+  for (const line of lines) {
+    const tab = line.indexOf("\t");
+    if (tab < 0) continue;
+    const parts = line.slice(0, tab).trim().split(/\s+/);
+    const path = line.slice(tab + 1);
+    if (!path) continue;
+    const key = `${parts[0]}:${parts[1]}`;
+    let entry = cache.get(path);
+    if (!entry || entry.key !== key) {
+      try {
+        const text = await fs.readFile(path, "utf8");
+        const base = path.split("/").pop().replace(/\.jsonl$/, "");
+        entry = { key, items: L.parseClaudeTranscript(text, { sid: base }) };
+      } catch {
+        continue;
+      }
+      cache.set(path, entry);
+    }
+    seen.add(path);
+    items.push(...L.ageOutRunning(entry.items));
+  }
+  for (const p of Array.from(cache.keys())) if (!seen.has(p)) cache.delete(p);
+  return { items: L.mergeCommands([items], 200), absent: lines.length === 0 };
+}
+
+async function loadAll(claudeCache) {
+  const now = Date.now();
+  const keys = ["opencode", "hermes", "claude"];
+  const results = await Promise.allSettled([loadOpenCode(), loadHermes(now), loadClaude(claudeCache)]);
+  const items = [];
+  const stats = {};
+  const errors = [];
+  results.forEach((res, i) => {
+    const key = keys[i];
+    if (res.status === "fulfilled") {
+      stats[key] = { count: res.value.items.length, absent: Boolean(res.value.absent) };
+      items.push(...res.value.items);
+    } else {
+      stats[key] = { count: 0, absent: false };
+      errors.push(`${L.SOURCE_LABELS[key]}: ${firstLine(res.reason?.message ?? res.reason)}`);
+    }
+  });
+  return { items: L.mergeCommands([items], DISPLAY_LIMIT), stats, errors, now };
+}
+
+// ------------------------------------------------------------------ styling
+
+function sourceColor(t, source) {
+  if (source === "opencode") return t.ansi6 ?? t.accent ?? t.foreground;
+  if (source === "claude") return t.ansi3 ?? t.accent ?? t.foreground;
+  if (source === "hermes") return t.ansi5 ?? t.accent ?? t.foreground;
+  return t.accent ?? t.foreground;
+}
+
+function statusColor(t, status) {
+  if (status === "running") return t.working ?? t.ansi3 ?? t.accent;
+  if (status === "ok") return t.done ?? t.ansi2 ?? t.accent;
+  if (status === "error") return t.blocked ?? t.ansi1 ?? t.accent;
+  return t.dim ?? t.muted;
+}
+
+function exitBadge(it) {
+  if (it.status === "running") return "running";
+  if (it.exit != null) return `exit ${it.exit}`;
+  if (it.status === "error") return "error";
+  if (it.status === "unknown") return "unknown";
+  return "";
+}
+
+function projectName(dir) {
+  if (!dir) return "";
+  try {
+    if (dir === home()) return "~";
+  } catch { /* home unavailable */ }
+  return L.baseName(dir);
+}
+
+function windowSummary(stats) {
+  const bits = [`${stats.total} recent`];
+  if (stats.running) bits.push(`${stats.running} running`);
+  if (stats.failed) bits.push(`${stats.failed} failed`);
+  return bits.join(" · ");
+}
+
+// ------------------------------------------------------------------ the mod
+
+export default class CmdLog extends View {
+  init(_props, cx) {
+    this.p = props() ?? {};
+    this.isWindow = Boolean(this.p.overlay);
+    this.items = [];
+    this.stats = {};
+    this.errors = [];
+    this.loaded = false;
+    this.loading = false;
+    this.updatedAt = 0;
+    this.query = "";
+    this.source = "all";
+    this.scope = "all";
+    this.expandedId = this.isWindow && typeof this.p.focus === "string" ? this.p.focus : null;
+    this.copied = null;
+    this.claudeCache = new Map();
+    this.size = null;
+    this.scroll = this.isWindow ? ScrollHandle.new() : null;
+    this.pendingFocusScroll = Boolean(this.isWindow && this.expandedId);
+    if (this.isWindow) {
+      this.search = InputState.new({ placeholder: "Search commands, projects, sessions…" });
+      this.search.on("change", (_e, cx) => {
+        this.query = this.search.value();
+        cx.notify();
+      });
+      this.handle = cx.focus_handle();
+    }
+    if (checking()) return;
+    if (this.isWindow) {
+      cx.timer.after(120, () => {
+        try { this.search?.focus(); } catch { /* window already closed */ }
+      });
+    }
+    this.refresh(cx);
+    cx.timer.every(POLL_MS, (cx) => {
+      if (window()?.visible === false) return;
+      this.refresh(cx);
+    });
+  }
+
+  async close() {
+    try { this.search?.release(); } catch { /* already released */ }
+    this.search = null;
+    try { this.scroll?.release(); } catch { /* already released */ }
+    this.scroll = null;
+  }
+
+  refresh(cx) {
+    if (this.loading) return;
+    this.loading = true;
+    cx.spawn(async (acx) => {
+      let result;
+      try {
+        result = await loadAll(this.claudeCache);
+      } catch (e) {
+        result = { items: this.items, stats: this.stats, errors: [`cmdlog: ${firstLine(e?.message ?? e)}`], now: Date.now() };
+      }
+      this.loading = false;
+      this.items = result.items;
+      this.stats = result.stats;
+      this.errors = result.errors;
+      this.updatedAt = result.now;
+      this.loaded = true;
+      if (this.pendingFocusScroll) {
+        this.pendingFocusScroll = false;
+        const view = this.computeView();
+        const idx = view.list.findIndex((it) => it.id === this.expandedId);
+        if (idx >= 0) {
+          try { this.scroll?.scroll_to_item(idx); } catch { /* no scroll handle */ }
+        }
+      }
+      acx.notify();
+    });
+  }
+
+  focusedTerminalAddress() {
+    const f = focused();
+    if (f?.terminal) return f.terminal;
+    const fa = agents().find((a) => a.focused);
+    return fa?.address ?? null;
+  }
+
+  computeView() {
+    const ts = terminals();
+    const matcher = this.isWindow ? L.terminalMatcher(this.focusedTerminalAddress(), ts) : null;
+    const termScope = Boolean(this.isWindow && this.scope === "terminal" && matcher);
+    let list = L.filterCommands(this.items, { query: this.query, source: this.source });
+    if (termScope) list = list.filter((it) => L.matchesTerminal(it, matcher));
+    return { ts, matcher, termScope, list };
+  }
+
+  openHistory(focusId) {
+    openOverlay({
+      mod: "cmdlog",
+      kind: "window",
+      key: HISTORY_KEY,
+      width: 760,
+      height: 640,
+      ...(focusId ? { props: { focus: focusId } } : {}),
+    });
+  }
+
+  copy(cx, item, field) {
+    const text = field === "output" ? (item.output ?? "") : item.command;
+    if (!text) return;
+    try { cx.write_to_clipboard(text); } catch { /* clipboard unavailable */ }
+    this.copied = { id: item.id, field };
+    cx.notify();
+    cx.timer.after(1500, (tcx) => {
+      if (this.copied && this.copied.id === item.id && this.copied.field === field) {
+        this.copied = null;
+        tcx.notify();
+      }
+    });
+  }
+
+  isCopied(item, field) {
+    return Boolean(this.copied && this.copied.id === item.id && this.copied.field === field);
+  }
+
+  openTerminal(address) {
+    if (this.isWindow && this.p.overlay) {
+      try { closeOverlay(this.p.overlay); } catch { /* already closed */ }
+    }
+    try { run("pane.focus", { terminal: address }); } catch { /* terminal vanished */ }
+  }
+
+  iconButton(t, id, label, tip, onClick) {
+    return h_flex().id(id).h(20).px(6).flex_none().items_center().justify_center().rounded(5).text_size(11)
+      .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()
+      .tooltip(tip).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stopPropagation?.(); onClick(_e, cx); }).child(label);
+  }
+
+  textButton(t, id, label, primary, tip, onClick) {
+    return h_flex().id(id).h(25).px(9).flex_none().items_center().justify_center().rounded(6).border_1()
+      .border_color(primary ? t.accent : t.input).bg(primary ? t.solid : t.raised)
+      .text_color(primary ? t.solid_foreground : t.foreground).text_size(11).font_medium().cursor_pointer()
+      .hover((s) => s.opacity(0.88)).tooltip(tip)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stopPropagation?.(); onClick(_e, cx); }).child(label);
+  }
+
+  // ---------------------------------------------------------------- sidebar
+
+  renderSidebar(t) {
+    const mono = settings().font_family ?? "JetBrains Mono";
+    const stats = L.summarize(this.items);
+    const height = this.size?.height ?? 168;
+    const maxRows = Math.max(2, Math.min(12, Math.floor((height - 34) / 21)));
+    const rows = this.items.slice(0, maxRows);
+
+    const header = h_flex().id("cmdlog-head").flex_none().h(26).px(8).mx(8).mt(2).items_center().justify_between()
+      .text_size(11.5).font_medium().text_color(t.dim).cursor_pointer()
+      .hover((s) => s.text_color(t.foreground))
+      .tooltip("Agent Commands — click to open the full history window (most recent 300 loaded)")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stopPropagation?.(); this.openHistory(null); })
+      .child(h_flex().gap(6).min_w(0).items_center()
+        .child("Commands")
+        .child(div().text_size(11).truncate().text_color(this.items.length ? t.muted : t.dim)
+          .child(!this.loaded ? "loading…" : stats.total === 0 ? "none yet" : windowSummary(stats))))
+      .child(h_flex().gap(2).flex_none().items_center()
+        .child(this.iconButton(t, "cmdlog-refresh", this.loading ? "·" : "↻", "Refresh command history", (_e, cx) => this.refresh(cx)))
+        .child(this.iconButton(t, "cmdlog-open", "↗", "Open the full Agent Commands window", () => this.openHistory(null))));
+
+    const body = rows.length === 0
+      ? v_flex().flex_1().min_h(0).px(14).py(6).justify_center()
+          .child(div().text_size(11).text_color(t.dim)
+            .child(!this.loaded ? "Loading agent commands…" : this.errors.length ? this.errors[0] : "No agent shell commands found."))
+      : v_flex().id("cmdlog-rows").flex_1().min_h(0).px(8).pb(6).gap(1).overflow_y_scrollbar().mode("hover")
+          .children(rows.map((it) => {
+            const c = statusColor(t, it.status);
+            return h_flex().id(`cmdlog-row-${L.shortHash(it.id)}`).h(20).flex_none().px(4).gap(6).items_center().rounded(5)
+              .hover((s) => s.bg(t.hover)).cursor_pointer()
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .on_click((_e, cx) => { cx.stopPropagation?.(); this.openHistory(it.id); })
+              .tooltip(`${L.SOURCE_LABELS[it.source] ?? it.source}${it.dir ? " · " + it.dir : ""}\n${it.command}`)
+              .child(div().w(6).h(6).flex_none().rounded(3).bg(c)
+                .when(it.status === "running", (el) => el.loop("opacity", { from: 0.35, to: 1, period: 900 })))
+              .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(10.5)
+                .text_color(it.status === "error" ? (t.ansi1 ?? t.foreground) : t.foreground)
+                .child(L.oneLine(it.command, 120)))
+              .child(div().flex_none().text_size(10).text_color(t.dim).child(L.formatAgo(it.ts, Date.now())));
+          }));
+
+    return v_flex().id("cmdlog-sidebar").size_full().min_h(0)
+      .on_size_change((size, cx) => {
+        const zoom = settings().zoom || 1;
+        const h = Math.round(size.height / zoom);
+        if (h > 0 && Math.abs(h - (this.size?.height ?? 0)) >= 2) {
+          this.size = { height: h };
+          cx.notify();
+        }
+      })
+      .child(header)
+      .child(body);
+  }
+
+  // ----------------------------------------------------------------- window
+
+  renderChip(t, id, label, active, onClick, tip) {
+    return h_flex().id(id).h(24).px(8).gap(5).flex_none().items_center().rounded(6)
+      .bg(active ? t.selected : t.hover).text_color(active ? t.foreground : t.muted)
+      .text_size(11).font_medium().cursor_pointer()
+      .when(Boolean(tip), (el) => el.tooltip(tip))
+      .hover((s) => s.bg(t.selected).text_color(t.foreground))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stopPropagation?.(); onClick(_e, cx); })
+      .child(label);
+  }
+
+  renderDetail(t, it, mono, terminalAddr) {
+    const commandText = it.command.length > 4000 ? it.command.slice(0, 4000) + "\n… (truncated — Copy command copies all of it)" : it.command;
+    const outputText = it.output ? L.clipTail(it.output, 1200) : null;
+    let buttons = h_flex().gap(6).items_center().flex_wrap()
+      .child(this.textButton(t, `cmdlog-copy-${L.shortHash(it.id)}`, this.isCopied(it, "command") ? "Copied ✓" : "Copy command", true, "Copy the full command", (_e, cx) => this.copy(cx, it, "command")))
+      .when(Boolean(outputText), (el) => el.child(
+        this.textButton(t, `cmdlog-copyout-${L.shortHash(it.id)}`, this.isCopied(it, "output") ? "Copied ✓" : "Copy output", false, "Copy the captured output", (_e, cx) => this.copy(cx, it, "output"))))
+      .when(Boolean(terminalAddr), (el) => el.child(
+        this.textButton(t, `cmdlog-goto-${L.shortHash(it.id)}`, `Show terminal (${terminalAddr})`, false, "Focus the live agent terminal for this session", () => this.openTerminal(terminalAddr))));
+    if (it.sid) {
+      buttons = buttons.child(div().flex_1().min_w(0));
+      buttons = buttons.child(div().text_size(10).text_color(t.dim).truncate().tooltip(it.sid).child(`session ${it.sid}`));
+    }
+    return v_flex().pl(15).pt(2).gap(8)
+      .child(v_flex().rounded(8).bg(t.background).border_1().border_color(t.border).p(9).gap(6)
+        .child(div().text_size(10).font_medium().text_color(t.dim).child("COMMAND"))
+        .child(div().font_family(mono).text_size(11.5).line_height(1.45).text_color(t.foreground).child(commandText))
+        .when(Boolean(outputText), (el) => el
+          .child(div().h(1).w_full().bg(t.border))
+          .child(div().text_size(10).font_medium().text_color(t.dim).child("OUTPUT (tail)"))
+          .child(div().font_family(mono).text_size(10.5).line_height(1.4).text_color(t.muted ?? t.foreground).child(outputText))))
+      .child(buttons);
+  }
+
+  renderRow(t, it, ts, mono, now) {
+    const expanded = this.expandedId === it.id;
+    const c = statusColor(t, it.status);
+    const sc = sourceColor(t, it.source);
+    const terminalAddr = L.matchTerminalForItem(it, ts);
+    const badge = exitBadge(it);
+    const metaTitle = [it.title, it.desc && it.desc !== it.title ? it.desc : null].filter(Boolean).join(" · ");
+    const hash = L.shortHash(it.id);
+
+    const topLine = h_flex().gap(8).items_center()
+      .child(div().w(7).h(7).flex_none().rounded(4).bg(c)
+        .when(it.status === "running", (el) => el.loop("opacity", { from: 0.35, to: 1, period: 900 })))
+      .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(12)
+        .text_color(it.status === "error" ? (t.ansi1 ?? t.foreground) : t.foreground)
+        .child(L.oneLine(it.command, 400)))
+      .child(div().flex_none().text_size(10).text_color(t.dim).child(expanded ? "▾" : "▸"));
+
+    const metaLine = h_flex().pl(15).gap(6).items_center().text_size(10.5)
+      .child(div().flex_none().font_medium().text_color(sc).child(L.SOURCE_LABELS[it.source] ?? it.source))
+      .when(Boolean(it.dir), (el) => el.child(div().flex_none().text_color(t.muted).tooltip(it.dir).child(projectName(it.dir))))
+      .when(Boolean(badge), (el) => el.child(div().flex_none().font_medium().text_color(c).child(badge)))
+      .when(Boolean(it.durationMs != null), (el) => el.child(div().flex_none().text_color(t.dim).child(L.formatDuration(it.durationMs))))
+      .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(metaTitle))
+      .child(div().flex_none().text_color(t.dim).child(L.formatAgo(it.ts, now)));
+
+    return v_flex().id(`cmdlog-item-${hash}`).flex_none().rounded(8).p(8).gap(5).cursor_pointer()
+      .when(expanded, (el) => el.bg(t.surface ?? t.raised).border_1().border_color(t.border))
+      .hover((s) => s.bg(expanded ? (t.surface ?? t.raised) : (t.hover ?? t.raised)))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => {
+        cx.stopPropagation?.();
+        this.expandedId = expanded ? null : it.id;
+        cx.notify();
+      })
+      .child(topLine)
+      .child(metaLine)
+      .when(expanded, (el) => el.child(this.renderDetail(t, it, mono, terminalAddr)));
+  }
+
+  renderWindow(t) {
+    const mono = settings().font_family ?? "JetBrains Mono";
+    const now = Date.now();
+    const { ts, matcher, termScope, list } = this.computeView();
+    const stats = L.summarize(this.items);
+    const overlayId = this.p.overlay;
+    const close = () => { try { closeOverlay(overlayId); } catch { /* already closed */ } };
+
+    const counts = {};
+    for (const it of this.items) counts[it.source] = (counts[it.source] ?? 0) + 1;
+    const sourceKeys = L.SOURCE_ORDER.filter((s) => (counts[s] ?? 0) > 0 || this.source === s);
+
+    const header = h_flex().items_center().gap(8)
+      .child(div().text_size(15).font_semibold().child("Agent Commands"))
+      .child(div().text_size(11).text_color(t.muted).truncate()
+        .child(!this.loaded ? "loading…" : stats.total === 0 ? "nothing yet" : windowSummary(stats)))
+      .child(div().flex_1())
+      .child(this.iconButton(t, "cmdlog-win-refresh", this.loading ? "·" : "↻", "Refresh now", (_e, cx) => this.refresh(cx)))
+      .child(this.iconButton(t, "cmdlog-win-close", "×", "Close (Esc)", () => close()));
+
+    const searchRow = h_flex().gap(6).items_center()
+      .on_mouse_down("left", (_e, cx) => {
+        cx.stop_propagation();
+        try { this.search?.focus(); } catch { /* window closing */ }
+      })
+      .child(Input.new(this.search).h(34).flex_1().min_w(0).px(10).rounded(9).border_1().border_color(t.input)
+        .bg(t.background).text_size(12.5).text_color(t.foreground))
+      .when(Boolean(this.query) || this.source !== "all" || this.scope !== "all", (el) => el.child(
+        this.textButton(t, "cmdlog-clear-filters", "Clear", false, "Clear search and filters", (_e, cx) => {
+          this.query = "";
+          this.source = "all";
+          this.scope = "all";
+          try { this.search?.set_value(""); } catch { /* window closing */ }
+          cx.notify();
+        })));
+
+    const chips = [];
+    if (matcher) {
+      chips.push(
+        this.renderChip(t, "cmdlog-scope-all", "All terminals", !termScope, (_e, cx) => { this.scope = "all"; cx.notify(); }, "Show commands from every terminal"),
+        this.renderChip(t, "cmdlog-scope-term", `This terminal (${matcher.address})`, termScope, (_e, cx) => { this.scope = "terminal"; cx.notify(); },
+          `Only commands from the focused ${L.SOURCE_LABELS[matcher.app] ?? matcher.app} terminal`)
+      );
+      chips.push(div().w(1).h(16).flex_none().bg(t.border));
+    }
+    for (const src of sourceKeys) {
+      chips.push(this.renderChip(t, `cmdlog-src-${src}`, `${L.SOURCE_LABELS[src] ?? src} ${counts[src] ?? 0}`, this.source === src,
+        (_e, cx) => {
+          this.source = this.source === src ? "all" : src;
+          cx.notify();
+        }, `Show only ${L.SOURCE_LABELS[src] ?? src} commands`));
+    }
+    const chipRow = h_flex().gap(6).items_center().flex_wrap().children(chips);
+
+    let body;
+    if (!this.loaded) {
+      body = v_flex().flex_1().min_h(0).items_center().justify_center()
+        .child(div().text_size(12).text_color(t.dim).child("Loading agent commands…"));
+    } else if (this.items.length === 0) {
+      body = v_flex().flex_1().min_h(0).items_center().justify_center().gap(6).px(24)
+        .child(div().text_size(13).font_medium().child("No agent shell commands found yet"))
+        .child(div().text_size(11.5).text_color(t.dim).child("OpenCode, Claude Code and Hermes sessions on this computer are scanned read-only."))
+        .when(this.errors.length > 0, (el) => el
+          .child(div().h(6))
+          .children(this.errors.map((err) => div().text_size(11).text_color(t.ansi1 ?? t.blocked).child(err))));
+    } else if (list.length === 0) {
+      body = v_flex().flex_1().min_h(0).items_center().justify_center().gap(8)
+        .child(div().text_size(12).text_color(t.dim).child("No commands match these filters."))
+        .child(this.textButton(t, "cmdlog-clear-empty", "Clear filters", false, "Reset search and filters", (_e, cx) => {
+          this.query = "";
+          this.source = "all";
+          this.scope = "all";
+          try { this.search?.set_value(""); } catch { /* window closing */ }
+          cx.notify();
+        }));
+    } else {
+      body = v_flex().id("cmdlog-list").flex_1().min_h(0).gap(2).overflow_y_scrollbar().mode("hover")
+        .track_scroll(this.scroll)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .children(list.map((it) => this.renderRow(t, it, ts, mono, now)));
+    }
+
+    const upd = L.formatAgo(this.updatedAt, now);
+    const footerLeft = this.errors.length > 0
+      ? `Sources: ${this.errors.join(" · ")}`
+      : !this.loaded ? "Loading sources…" : upd === "now" ? "Updated just now" : `Updated ${upd} ago${this.loading ? " · refreshing…" : ""}`;
+    const footer = h_flex().flex_none().gap(8).items_center().justify_between().text_size(10.5).text_color(t.dim)
+      .child(div().flex_1().min_w(0).truncate()
+        .when(this.errors.length > 0, (el) => el.text_color(t.ansi1 ?? t.blocked))
+        .tooltip(this.errors.length > 0 ? this.errors.join("\n") : "Sources: OpenCode, Claude Code, Hermes")
+        .child(footerLeft))
+      .child(div().flex_none().child(`${list.length} shown · click a command to expand · Esc to close`));
+
+    return v_flex().id("cmdlog-window").track_focus(this.handle).size_full().min_h(0).p(14).gap(10)
+      .bg(t.popover).text_color(t.foreground).text_size(12.5)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape") {
+          cx.stop_propagation();
+          close();
+        }
+      })
+      .child(header)
+      .child(searchRow)
+      .when(chips.length > 0, (el) => el.child(chipRow))
+      .child(body)
+      .child(footer);
+  }
+
+  render(cx) {
+    const t = theme();
+    return this.isWindow ? this.renderWindow(t) : this.renderSidebar(t);
+  }
+}

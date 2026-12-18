@@ -1,0 +1,422 @@
+// Pure logic for the cmdlog mod: parsing agent shell-tool records from local
+// transcripts/SQLite rows, filtering, terminal matching and display formatting.
+// No herdr/fs imports here, so everything is unit-testable under plain Node.
+
+export const SOURCE_LABELS = { opencode: "OpenCode", claude: "Claude Code", hermes: "Hermes", codex: "Codex" };
+export const SOURCE_ORDER = ["opencode", "claude", "hermes"];
+
+// ------------------------------------------------------------------ text utils
+
+const OSC_RE = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g;
+const CSI_RE = /\u001b\[[0-?]*[ -/]*[@-~]/g;
+const ESC_RE = /\u001b[@-Z\\-_]/g;
+
+export function stripAnsi(text) {
+  return String(text ?? "").replace(OSC_RE, "").replace(CSI_RE, "").replace(ESC_RE, "");
+}
+
+export function normalizeTs(v) {
+  if (v == null || v === "") return 0;
+  if (typeof v === "number") {
+    if (!Number.isFinite(v) || v <= 0) return 0;
+    return v < 1e12 ? Math.round(v * 1000) : Math.round(v);
+  }
+  if (typeof v === "string") {
+    const trimmed = v.trim();
+    if (!trimmed) return 0;
+    const n = Number(trimmed);
+    if (Number.isFinite(n)) return normalizeTs(n);
+    const p = Date.parse(trimmed);
+    return Number.isFinite(p) ? p : 0;
+  }
+  return 0;
+}
+
+export function cleanOutput(raw, max = 1600) {
+  if (raw == null) return null;
+  const s = stripAnsi(String(raw)).replace(/\r\n/g, "\n").replace(/\s+$/, "");
+  if (!s) return null;
+  return s.length > max ? "…" + s.slice(s.length - (max - 1)) : s;
+}
+
+export function clipTail(text, max = 1600) {
+  const s = String(text ?? "");
+  if (s.length <= max) return s;
+  return "…" + s.slice(s.length - (max - 1));
+}
+
+export function shortHash(str) {
+  let h = 5381;
+  const s = String(str ?? "");
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+  return (h >>> 0).toString(36);
+}
+
+// ------------------------------------------------------------- source parsers
+
+function exitNumber(v) {
+  if (v == null || v === "") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.trunc(n) : null;
+}
+
+function sourceLabel(source) {
+  return SOURCE_LABELS[source] ?? source;
+}
+
+function openCodeStatus(statusRaw, metaRaw, exit) {
+  const st = String(statusRaw ?? "").toLowerCase();
+  const meta = String(metaRaw ?? "").toLowerCase();
+  if (st === "running" || st === "pending" || st === "starting") return "running";
+  if (meta === "error" || meta === "failed" || meta === "timeout" || st === "error" || st === "failed") return "error";
+  if (exit != null) return exit === 0 ? "ok" : "error";
+  if (st === "completed") return "ok";
+  return "unknown";
+}
+
+/** Rows from the OpenCode `session_part` query (see main.js openCodeSql). */
+export function parseOpenCodeRows(rows) {
+  const out = [];
+  for (const r of Array.isArray(rows) ? rows : []) {
+    if (!r || typeof r !== "object") continue;
+    const command = typeof r.cmd === "string" ? r.cmd.replace(/\s+$/, "") : "";
+    if (!command.trim()) continue;
+    const ran = normalizeTs(r.ran);
+    const done = normalizeTs(r.done);
+    const ts = normalizeTs(r.ts) || ran || done;
+    if (!ts) continue;
+    const exit = exitNumber(r.exit);
+    const sid = r.sid == null ? null : String(r.sid);
+    const uid = r.pid != null ? String(r.pid) : `${sid ?? "s"}:${ts}`;
+    out.push({
+      id: `opencode:${uid}`,
+      uid,
+      source: "opencode",
+      sid,
+      ts,
+      command,
+      title: typeof r.title === "string" && r.title ? r.title : null,
+      desc: null,
+      dir: typeof r.dir === "string" && r.dir ? r.dir : null,
+      status: openCodeStatus(r.status, r.meta, exit),
+      exit,
+      durationMs: ran && done && done >= ran ? done - ran : null,
+      output: cleanOutput(r.out),
+    });
+  }
+  return out;
+}
+
+/** Hermes `messages` rows: `calls` rows (assistant tool_calls) + `results` rows (tool results). */
+export function parseHermesRows(callRows, resultRows, now = Date.now()) {
+  const results = new Map();
+  for (const r of Array.isArray(resultRows) ? resultRows : []) {
+    if (!r || !r.cid) continue;
+    results.set(String(r.cid), r);
+  }
+  const out = [];
+  for (const row of Array.isArray(callRows) ? callRows : []) {
+    if (!row || typeof row !== "object") continue;
+    let calls;
+    try { calls = JSON.parse(typeof row.calls === "string" ? row.calls : "[]"); } catch { continue; }
+    if (!Array.isArray(calls)) continue;
+    const ts = normalizeTs(row.ts);
+    for (const c of calls) {
+      if (!c || typeof c !== "object") continue;
+      const fn = c.function && typeof c.function === "object" ? c.function : c;
+      if (fn.name !== "terminal") continue;
+      let args = fn.arguments ?? fn.input ?? {};
+      if (typeof args === "string") {
+        try { args = JSON.parse(args); } catch { continue; }
+      }
+      const command = args && typeof args.command === "string" ? args.command.replace(/\s+$/, "") : "";
+      if (!command.trim()) continue;
+      const callId = c.call_id != null ? String(c.call_id) : c.id != null ? String(c.id) : null;
+      if (!callId) continue;
+      const res = results.get(callId) ?? (c.id != null ? results.get(String(c.id)) : null);
+      const exit = res ? exitNumber(res.exit) : null;
+      let status;
+      if (res) status = exit != null ? (exit === 0 ? "ok" : "error") : "ok";
+      else status = ts && now - ts < 15 * 60 * 1000 && now - ts >= -60 * 1000 ? "running" : "unknown";
+      const doneTs = res ? normalizeTs(res.ts) : 0;
+      const sid = row.sid == null ? null : String(row.sid);
+      out.push({
+        id: `hermes:${callId}`,
+        uid: callId,
+        source: "hermes",
+        sid,
+        ts: ts || doneTs,
+        command,
+        title: typeof row.name === "string" && row.name ? row.name : null,
+        desc: null,
+        dir: typeof row.dir === "string" && row.dir ? row.dir : null,
+        status,
+        exit,
+        durationMs: doneTs && ts && doneTs >= ts ? doneTs - ts : null,
+        output: res ? cleanOutput(res.out) : null,
+      });
+    }
+  }
+  return out;
+}
+
+/** Claude Code transcript JSONL text (one session file) -> commands. */
+export function parseClaudeTranscript(text, meta = {}) {
+  const now = meta.now ?? Date.now();
+  const calls = [];
+  const results = new Map();
+  let sid = meta.sid || null;
+  let dir = meta.dir || null;
+  let title = meta.title || null;
+  let lastTs = 0;
+  for (const line of String(text ?? "").split("\n")) {
+    if (!line.trim()) continue;
+    let o;
+    try { o = JSON.parse(line); } catch { continue; }
+    if (!o || typeof o !== "object") continue;
+    if (o.sessionId && !sid) sid = String(o.sessionId);
+    if (typeof o.cwd === "string" && o.cwd) dir = o.cwd;
+    if (o.type === "custom-title" && typeof o.customTitle === "string" && o.customTitle) title = o.customTitle;
+    else if (o.type === "agent-name" && typeof o.agentName === "string" && o.agentName && !title) title = o.agentName;
+    const msg = o.message;
+    const content = Array.isArray(msg?.content) ? msg.content : Array.isArray(o.content) ? o.content : null;
+    if (!content) continue;
+    const ts = normalizeTs(o.timestamp);
+    if (ts > lastTs) lastTs = ts;
+    for (const b of content) {
+      if (!b || typeof b !== "object") continue;
+      if (b.type === "tool_use") {
+        const name = String(b.name ?? "");
+        if (name !== "Bash" && name !== "bash") continue;
+        const command = typeof b.input?.command === "string" ? b.input.command.replace(/\s+$/, "") : "";
+        if (!command.trim()) continue;
+        calls.push({
+          toolId: b.id != null ? String(b.id) : null,
+          command,
+          ts,
+          desc: typeof b.input?.description === "string" && b.input.description ? b.input.description : null,
+        });
+      } else if (b.type === "tool_result") {
+        if (b.tool_use_id == null) continue;
+        let out = b.content;
+        if (Array.isArray(out)) {
+          out = out.map((x) => (typeof x === "string" ? x : x && typeof x.text === "string" ? x.text : "")).filter(Boolean).join("\n");
+        } else if (out == null) out = "";
+        else if (typeof out !== "string") out = String(out);
+        results.set(String(b.tool_use_id), { isError: Boolean(b.is_error), output: out, ts });
+      }
+    }
+  }
+  const out = [];
+  calls.forEach((c, i) => {
+    const res = c.toolId ? results.get(c.toolId) : null;
+    let status;
+    let exit = null;
+    if (res) {
+      status = res.isError ? "error" : "ok";
+      const m = /(?:^|\n)Exit code:?\s*(\d+)/.exec(res.output);
+      if (m) exit = Number(m[1]);
+      else if (!res.isError) exit = 0;
+    } else {
+      status = c.ts && now - c.ts < 15 * 60 * 1000 && now - c.ts >= -60 * 1000 ? "running" : "unknown";
+    }
+    const uid = c.toolId || `${sid ?? "claude"}:${c.ts}:${i}`;
+    out.push({
+      id: `claude:${uid}`,
+      uid,
+      source: "claude",
+      sid,
+      ts: c.ts || lastTs || 0,
+      command: c.command,
+      title: title || null,
+      desc: c.desc || null,
+      dir: dir || null,
+      status,
+      exit,
+      durationMs: res && res.ts && c.ts && res.ts >= c.ts ? res.ts - c.ts : null,
+      output: res ? cleanOutput(res.output) : null,
+    });
+  });
+  return out;
+}
+
+// -------------------------------------------------------------- list handling
+
+/** A call that never got a result cannot stay "running" forever. Called for
+ *  cached transcripts, whose parsed status was frozen at first read. */
+export function ageOutRunning(items, now = Date.now(), maxAgeMs = 15 * 60 * 1000) {
+  return (Array.isArray(items) ? items : []).map((it) => {
+    if (!it || it.status !== "running" || it.exit != null) return it;
+    if (it.ts && now - it.ts >= maxAgeMs) return { ...it, status: "unknown" };
+    return it;
+  });
+}
+
+export function mergeCommands(lists, limit = 300) {
+  const seen = new Set();
+  const all = [];
+  for (const list of Array.isArray(lists) ? lists : []) {
+    for (const it of Array.isArray(list) ? list : []) {
+      if (!it || !it.id || seen.has(it.id)) continue;
+      seen.add(it.id);
+      all.push(it);
+    }
+  }
+  all.sort((a, b) => (b.ts || 0) - (a.ts || 0));
+  return typeof limit === "number" && limit >= 0 && all.length > limit ? all.slice(0, limit) : all;
+}
+
+export function filterCommands(items, { query = "", source = "all" } = {}) {
+  const tokens = String(query ?? "").toLowerCase().split(/\s+/).filter(Boolean);
+  return (Array.isArray(items) ? items : []).filter((it) => {
+    if (!it) return false;
+    if (source && source !== "all" && it.source !== source) return false;
+    if (!tokens.length) return true;
+    const hay = [
+      it.command ?? "",
+      it.dir ?? "",
+      it.title ?? "",
+      it.desc ?? "",
+      it.source ?? "",
+      sourceLabel(it.source),
+    ].join("\n").toLowerCase();
+    return tokens.every((tok) => hay.includes(tok));
+  });
+}
+
+export function summarize(items) {
+  const out = { total: 0, running: 0, failed: 0, ok: 0 };
+  for (const it of Array.isArray(items) ? items : []) {
+    if (!it) continue;
+    out.total++;
+    if (it.status === "running") out.running++;
+    else if (it.status === "error") out.failed++;
+    else if (it.status === "ok") out.ok++;
+  }
+  return out;
+}
+
+// --------------------------------------------------------- terminal matching
+
+function isLive(t) {
+  return Boolean(t) && (t.state == null || t.state === "live");
+}
+
+function recordSid(key, rec) {
+  const r = rec && typeof rec === "object" ? rec : {};
+  const explicit = r.session ?? r.sessionId ?? r.session_id;
+  if (typeof explicit === "string" && explicit) return explicit;
+  if (/^ses_/.test(key) || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-/i.test(key)) return key;
+  return null;
+}
+
+function terminalSids(t) {
+  const sids = [];
+  const recs = t && t.records && typeof t.records === "object" ? t.records : {};
+  for (const key of Object.keys(recs)) {
+    const sid = recordSid(key, recs[key]);
+    if (sid && !sids.includes(sid)) sids.push(sid);
+  }
+  return sids;
+}
+
+function appOf(t) {
+  if (!t) return null;
+  if (t.program && (t.program.shell || t.program.agent === false)) return null;
+  const app = (t.report && t.report.app) || (t.program && t.program.agent ? t.program.key : null);
+  if (!app) return null;
+  const low = String(app).toLowerCase();
+  if (low === "zsh" || low === "bash" || low === "sh" || low === "fish") return null;
+  return low;
+}
+
+/** Address of the live terminal running the agent session this command came from, or null. */
+export function matchTerminalForItem(item, terminalsList) {
+  if (!item) return null;
+  const list = Array.isArray(terminalsList) ? terminalsList : [];
+  for (const t of list) {
+    if (!isLive(t)) continue;
+    if (terminalSids(t).includes(item.sid)) return t.address;
+  }
+  if (item.source === "opencode" && item.title) {
+    for (const t of list) {
+      if (!isLive(t)) continue;
+      if (appOf(t) !== "opencode") continue;
+      const rt = t.report && t.report.title;
+      if (rt === item.title && (!t.cwd || !item.dir || t.cwd === item.dir)) return t.address;
+    }
+  }
+  return null;
+}
+
+/** Matcher for "This terminal" filtering on the focused terminal, or null if it is not an agent. */
+export function terminalMatcher(address, terminalsList) {
+  if (!address) return null;
+  const list = Array.isArray(terminalsList) ? terminalsList : [];
+  const t = list.find((x) => x && x.address === address);
+  if (!t || !isLive(t)) return null;
+  const app = appOf(t);
+  if (!app) return null;
+  return {
+    address: t.address,
+    app,
+    sids: terminalSids(t),
+    title: t.report && typeof t.report.title === "string" ? t.report.title : null,
+    cwd: typeof t.cwd === "string" ? t.cwd : null,
+  };
+}
+
+export function matchesTerminal(item, matcher) {
+  if (!item || !matcher) return false;
+  if (Array.isArray(matcher.sids) && matcher.sids.includes(item.sid)) return true;
+  if (item.source === "opencode" && matcher.app === "opencode") {
+    if (matcher.title && item.title && matcher.title === item.title) {
+      return !matcher.cwd || !item.dir || matcher.cwd === item.dir;
+    }
+  }
+  if (item.source === "hermes" && matcher.app === "hermes") {
+    // Hermes doesn't report a transcript id to Herdr; fall back to the folder.
+    if (matcher.cwd && item.dir && matcher.cwd === item.dir) return true;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------- formatting
+
+export function formatAgo(ts, now = Date.now()) {
+  if (!ts) return "";
+  const d = Math.max(0, now - ts);
+  if (d < 5000) return "now";
+  if (d < 60000) return `${Math.floor(d / 1000)}s`;
+  if (d < 3600000) return `${Math.floor(d / 60000)}m`;
+  if (d < 86400000) return `${Math.floor(d / 3600000)}h`;
+  return `${Math.floor(d / 86400000)}d`;
+}
+
+export function formatDuration(ms) {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 10000) return `${(ms / 1000).toFixed(1)}s`;
+  if (ms < 60000) return `${Math.round(ms / 1000)}s`;
+  const m = Math.floor(ms / 60000);
+  const s = Math.round((ms % 60000) / 1000);
+  if (m < 60) return `${m}m ${String(s).padStart(2, "0")}s`;
+  return `${Math.floor(m / 60)}h ${String(m % 60).padStart(2, "0")}m`;
+}
+
+/** Single-line preview of a (possibly multi-line) command. */
+export function oneLine(cmd, max = 140) {
+  const lines = String(cmd ?? "")
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((l) => l.replace(/\t/g, " ").replace(/ {2,}/g, " ").trim())
+    .filter(Boolean);
+  let flat = lines.join(" ⏎ ");
+  if (flat.length > max) flat = flat.slice(0, Math.max(0, max - 1)) + "…";
+  return flat;
+}
+
+export function baseName(path) {
+  const parts = String(path ?? "").split(/[\\/]/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : "";
+}
