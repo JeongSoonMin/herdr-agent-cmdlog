@@ -441,6 +441,22 @@ function terminalSids(t) {
   return sids;
 }
 
+/** Session titles a terminal exposes: the agent report's title plus the terminal's
+ *  own title (agents prefix it, e.g. OpenCode's "OC | <session title>"). OpenCode
+ *  terminals that report no OSC records still carry their session in `title`. */
+function reportedTitles(t) {
+  const out = [];
+  const rt = t && t.report && t.report.title;
+  if (typeof rt === "string" && rt) out.push(rt);
+  const tt = t && t.title;
+  if (typeof tt === "string" && tt) {
+    out.push(tt);
+    const i = tt.lastIndexOf("| ");
+    if (i >= 0) out.push(tt.slice(i + 2).trim());
+  }
+  return out;
+}
+
 function appOf(t) {
   if (!t) return null;
   if (t.program && (t.program.shell || t.program.agent === false)) return null;
@@ -488,8 +504,8 @@ export function matchTerminalForItem(item, terminalsList) {
     for (const t of list) {
       if (!isLive(t)) continue;
       if (appOf(t) !== "opencode") continue;
-      const rt = t.report && t.report.title;
-      if (rt === item.title && (!t.cwd || !item.dir || t.cwd === item.dir)) return t.address;
+      if (!reportedTitles(t).includes(item.title)) continue;
+      if (!t.cwd || !item.dir || t.cwd === item.dir) return t.address;
     }
   }
   if (item.source !== "opencode") {
@@ -511,7 +527,7 @@ export function terminalMatcher(address, terminalsList) {
     address: t.address,
     app,
     sids: terminalSids(t),
-    title: t.report && typeof t.report.title === "string" ? t.report.title : null,
+    titles: reportedTitles(t),
     cwd: typeof t.cwd === "string" ? t.cwd : null,
   };
 }
@@ -520,7 +536,8 @@ export function matchesTerminal(item, matcher) {
   if (!item || !matcher) return false;
   if (Array.isArray(matcher.sids) && matcher.sids.includes(item.sid)) return true;
   if (item.source === "opencode" && matcher.app === "opencode") {
-    if (matcher.title && item.title && matcher.title === item.title) {
+    const titles = Array.isArray(matcher.titles) ? matcher.titles : [];
+    if (item.title && titles.includes(item.title)) {
       return !matcher.cwd || !item.dir || matcher.cwd === item.dir;
     }
   }

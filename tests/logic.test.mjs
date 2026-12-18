@@ -493,6 +493,29 @@ test("terminalMatcher + matchesTerminal implement 'This terminal' filtering", ()
   assert.equal(matchesTerminal(sampleItems[0], null), false);
 });
 
+test("OpenCode terminals with no OSC records still match via their terminal title", () => {
+  // OpenCode sometimes reports no session records at all; the session title then
+  // only lives in the terminal's own title ("OC | <session title>").
+  const list = [
+    { address: "t52", state: "live", cwd: "/Users/me/ml", records: {}, report: { app: "opencode", state: "idle" }, title: "OC | Training" },
+    { address: "t51", state: "live", cwd: "/Users/me/jesomi", report: { app: "opencode", state: "working", title: "Fix login" }, records: { "ses_1": {} } },
+  ];
+  assert.equal(matchTerminalForItem({ source: "opencode", sid: "ses_x", title: "Training", dir: "/Users/me/ml" }, list), "t52");
+  // same session title in a different folder must not jump
+  assert.equal(matchTerminalForItem({ source: "opencode", sid: "ses_x", title: "Training", dir: "/elsewhere" }, list), null);
+  // a different title in the same folder must not jump either
+  assert.equal(matchTerminalForItem({ source: "opencode", sid: "ses_x", title: "Other", dir: "/Users/me/ml" }, list), null);
+  // finished terminals are ignored even when the title matches
+  assert.equal(matchTerminalForItem(
+    { source: "opencode", sid: "ses_x", title: "Training", dir: "/Users/me/ml" },
+    [{ address: "t0", state: "finished", cwd: "/Users/me/ml", report: { app: "opencode" }, title: "OC | Training", records: {} }]
+  ), null);
+  const m52 = terminalMatcher("t52", list);
+  assert.deepEqual(m52.titles, ["OC | Training", "Training"]);
+  assert.equal(matchesTerminal({ source: "opencode", sid: "ses_x", title: "Training", dir: "/Users/me/ml" }, m52), true);
+  assert.equal(matchesTerminal({ source: "opencode", sid: "ses_x", title: "Other", dir: "/Users/me/ml" }, m52), false);
+});
+
 // ---------------------------------------------------------------- formatting
 
 test("formatAgo buckets seconds, minutes, hours and days", () => {
