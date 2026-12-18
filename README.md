@@ -1,6 +1,6 @@
 # herdr-cmdlog
 
-**Agent Commands** for [Herdr](https://herdr.dev): a live history of the shell commands your coding agents ran — OpenCode, Claude Code and Hermes — in one sidebar feed and one searchable window, without touching their databases or transcripts.
+**Agent Commands** for [Herdr](https://herdr.dev): a live history of the shell commands your coding agents ran — OpenCode, Claude Code, Hermes and Antigravity (`agy`) — in one sidebar feed and one searchable window, without touching their databases or transcripts.
 
 ![Agent Commands window and sidebar block](preview.png)
 
@@ -31,12 +31,12 @@ Ask your agent inside Herdr:
 
 ## Features
 
-- **Three agent sources, one timeline.** Every command tool call — command, exit code, duration, captured output tail, project folder, session title and source — merged newest first and refreshed every 3 s.
+- **Four agent sources, one timeline.** Every command tool call — command, exit code, duration, captured output tail, project folder, session title and source — merged newest first and refreshed every 3 s.
 - **Sidebar block (~168 px).** Header `Commands` + summary (`241 recent · 1 running · 10 failed`), refresh and open buttons, then as many recent one-line rows as fit (2–12 depending on block height). Clicking a row opens the full window with that command expanded and scrolled into view.
-- **Full window (760×640).** Search box (matches command, folder, session title, description and source; space-separated tokens are AND-ed), scope chips (`All terminals` / `This terminal (t51)` when an agent terminal is focused), and source chips with live counts (`OpenCode 150`, `Hermes 91`, `Claude Code …`). Click a row to expand: full command in monospace, captured output tail, **Copy command**, **Copy output**, **Show terminal (t51)** and the session id.
+- **Full window (760×640).** Search box (matches command, folder, session title, description and source; space-separated tokens are AND-ed), scope chips (`All terminals` / `This terminal (t51)` when an agent terminal is focused), and source chips with live counts (`OpenCode 150`, `Hermes 81`, `Antigravity 69`, `Claude Code …`). Click a row to expand: full command in monospace, captured output tail, **Copy command**, **Copy output**, **Show terminal (t51)** and the session id.
 - **Jump back to the terminal.** Rows whose session is still live in Herdr get a `Show terminal` button that closes the window and focuses that pane (`pane.focus`). Matching uses Herdr's terminal records (session id), then the OpenCode window title + folder, then the folder for Hermes.
 - **Status at a glance.** Green dot + `exit 0`, red dot + `exit 2` (or `error` when no code was reported), pulsing amber dot + `running`, grey for stale calls with no result. A failed command's one-line text is tinted red.
-- **Strictly read-only.** OpenCode and Hermes SQLite files are opened with `sqlite3 -readonly`; Claude Code transcripts are only read. Nothing is written anywhere, and a missing source is silently skipped.
+- **Strictly read-only.** OpenCode and Hermes SQLite files are opened with `sqlite3 -readonly`; Claude Code and Antigravity transcripts/metadata are only read. Nothing is written anywhere, and a missing source is silently skipped.
 
 ## Sources
 
@@ -45,6 +45,7 @@ Ask your agent inside Herdr:
 | OpenCode | `~/.local/share/opencode/opencode.db` (`session_part` + `session_v2`) | `shell`, `bash` | 150 most recent calls; exit code, duration and output tail come from the tool state JSON. |
 | Claude Code | `~/.claude/projects/*/*.jsonl` | `Bash` | Files modified in the last 14 days, 12 most recently modified; `tool_use` blocks paired with `tool_result` by id. Title from `custom-title` / `agent-name` lines. |
 | Hermes | `~/.hermes/state.db` (`messages` + `sessions`) | `terminal` | 80 most recent assistant messages containing terminal calls; results joined by `tool_call_id`. Hermes stores no per-call start time, so duration is result time minus assistant message time. |
+| Antigravity (`agy`) | `~/.gemini/antigravity-cli/brain/<conversation>/.system_generated/logs/transcript_full.jsonl` + `cache/conversation_metadata.json` | `run_command` | 12 most recently modified transcripts from the last 14 days. The `GENERIC` steps after each `PLANNER_RESPONSE` tool batch carry exit code, duration and `Command output:`; session title and workspace folder come from `conversation_metadata.json`. |
 
 OpenCode and Hermes need the `sqlite3` command-line tool on `PATH` (it ships with macOS). If it is missing or a database is unreadable, the window shows a red `Sources: …` line in the footer and the other sources keep working.
 
@@ -52,9 +53,9 @@ OpenCode and Hermes need the `sqlite3` command-line tool on `PATH` (it ships wit
 
 - **Read-only, local only.** Works for agent sessions stored on this computer under the current user's home folder. Remote-machine sessions are not fetched until Herdr mirrors their files locally.
 - **Claude Code coverage varies by version.** Current Claude Code keeps `Bash` calls in its JSONL transcripts; this was verified with unit-test fixtures because this machine's transcripts predate shell tool calls. Other Claude tools (`Read`, `Edit`, `Write`, …) are ignored.
-- **Only shell tools.** Hermes `execute_code`, Claude background tasks and OpenCode non-shell tools are not listed. Hidden reasoning, prompts and messages are never read into the UI.
-- **`running` is a heuristic for Hermes and Claude.** A tool call with no result yet shows as `running` for 15 minutes after it was issued, then flips to `unknown` — the transcript formats do not record completion of dangling calls.
-- **History depth is capped.** 150 OpenCode calls + 80 Hermes messages + up to 12 Claude files, merged and limited to the newest 300 rows. Older commands are still in the databases if you need them.
+- **Only shell tools.** Hermes `execute_code`, Antigravity's file tools (`read_file`, `write_file`, …), Claude background tasks and OpenCode non-shell tools are not listed. Hidden reasoning, prompts and messages are never read into the UI.
+- **`running` is a heuristic for Hermes, Claude and Antigravity.** A tool call with no result yet shows as `running` for 15 minutes after it was issued, then flips to `unknown` — the transcript formats do not record completion of dangling calls. Antigravity background tasks that are launched with "Tool is running as a background task" stay `running` while fresh and then become `unknown` even if the task finishes later in the conversation.
+- **History depth is capped.** 150 OpenCode calls + 80 Hermes messages + up to 12 Claude files + up to 12 Antigravity transcripts, merged and limited to the newest 300 rows. Older commands are still in the databases/transcripts if you need them.
 - **Output is a tail.** Up to 1,600 characters of stripped output are kept per call (ANSI escapes removed); the detail box shows up to 1,200. Use the terminal itself for full logs.
 - **Polls only while mounted.** The sidebar block and every open window each poll every 3 s; a hidden window pauses. There is no background daemon and no data is stored by the mod.
 - **`This terminal` needs a focused agent terminal.** When the focused pane is a plain shell, the scope chips stay hidden and the list shows all terminals.

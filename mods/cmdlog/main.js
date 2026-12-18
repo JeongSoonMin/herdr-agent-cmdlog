@@ -10,8 +10,8 @@ import * as L from "./logic.js";
 const POLL_MS = 3000;
 const MAX_OPENCODE = 150;
 const MAX_HERMES = 80;
-const MAX_CLAUDE_FILES = 12;
-const MAX_CLAUDE_DAYS = 14;
+const TRANSCRIPT_FILES = 12;
+const TRANSCRIPT_DAYS = 14;
 const OUTPUT_CHARS = 1600;
 const DISPLAY_LIMIT = 300;
 const HISTORY_KEY = "cmdlog-history";
@@ -53,12 +53,14 @@ FROM messages m WHERE m.role = 'tool' AND m.tool_name = 'terminal'
 ORDER BY m.id DESC LIMIT ${MAX_HERMES * 2}`;
 }
 
-function claudeScanScript() {
+/** Lists the newest transcript files below $1 as "<mtime> <size>\\t<path>" lines.
+ *  An optional metaLine (shell) may print one leading "M\\t<stat>" line. */
+function transcriptScanScript(findExpr, metaLine = "") {
   return `d="$1"; [ -d "$d" ] || exit 0
-find "$d" -type f -name '*.jsonl' -mtime -${MAX_CLAUDE_DAYS} 2>/dev/null | while IFS= read -r f; do
+${metaLine}find "$d" -type f ${findExpr} -mtime -${TRANSCRIPT_DAYS} 2>/dev/null | while IFS= read -r f; do
   s=$(stat -f '%m %z' "$f" 2>/dev/null || stat -c '%Y %s' "$f" 2>/dev/null) || continue
   printf '%s\\t%s\\n' "$s" "$f"
-done | sort -rn | head -${MAX_CLAUDE_FILES}`;
+done | sort -rn | head -${TRANSCRIPT_FILES}`;
 }
 
 async function sqliteJson(db, sql) {
@@ -105,7 +107,7 @@ async function loadClaude(cache) {
   const dir = `${home()}/.claude/projects`;
   let r;
   try {
-    r = await exec("sh", ["-c", claudeScanScript(), "cmdlog-claude", dir], { timeout: 15000 });
+    r = await exec("sh", ["-c", transcriptScanScript("-name '*.jsonl'"), "cmdlog-claude", dir], { timeout: 15000 });
   } catch {
     return { items: [], absent: true };
   }
@@ -138,10 +140,93 @@ async function loadClaude(cache) {
   return { items: L.mergeCommands([items], 200), absent: lines.length === 0 };
 }
 
-async function loadAll(claudeCache) {
+const AGY_META_LINE = "m=\"$2\"; [ -f \"$m\" ] && { ms=$(stat -f '%m %z' \"$m\" 2>/dev/null || stat -c '%Y %s' \"$m\" 2>/dev/null); [ -n \"$ms\" ] && printf 'M\\t%s\\n' \"$ms\"; }\n";
+
+/** Titles and workspace folders from agy's conversation_metadata.json, cached by file stat. */
+async function agyMetadata(base, key, cache) {
+  if (!key) return cache.meta ?? new Map();
+  if (cache.metaKey === key && cache.meta) return cache.meta;
+  try {
+    const raw = await fs.readFile(`${base}/cache/conversation_metadata.json`, "utf8");
+    const convs = JSON.parse(raw)?.conversations ?? {};
+    const map = new Map();
+    for (const [sid, v] of Object.entries(convs)) {
+      const s = v && typeof v === "object" && v.summary && typeof v.summary === "object" ? v.summary : {};
+      const title = (typeof s.Title === "string" && s.Title) || (typeof s.Preview === "string" && s.Preview) || null;
+      const uri = Array.isArray(s.WorkspaceURIs) ? s.WorkspaceURIs[0] : null;
+      map.set(sid, { title, dir: L.fileUriToPath(uri) });
+    }
+    cache.meta = map;
+    cache.metaKey = key;
+    return map;
+  } catch {
+    return cache.meta ?? new Map();
+  }
+}
+
+async function loadAntigravity(cache) {
+  const base = `${home()}/.gemini/antigravity-cli`;
+  const metaPath = `${base}/cache/conversation_metadata.json`;
+  let r;
+  try {
+    r = await exec(
+      "sh",
+      ["-c", transcriptScanScript("-path '*/.system_generated/logs/transcript_full.jsonl'", AGY_META_LINE), "cmdlog-agy", `${base}/brain`, metaPath],
+      { timeout: 15000 }
+    );
+  } catch {
+    return { items: [], absent: true };
+  }
+  if (r.code !== 0) return { items: [], absent: true };
+  const lines = (r.stdout ?? "").split("\n").map((x) => x.trimEnd()).filter(Boolean);
+  let metaKey = "";
+  const files = [];
+  for (const line of lines) {
+    if (line.startsWith("M\t")) { metaKey = line.slice(2).trim(); continue; }
+    const tab = line.indexOf("\t");
+    if (tab < 0) continue;
+    const path = line.slice(tab + 1);
+    if (path) files.push({ key: line.slice(0, tab).trim(), path });
+  }
+  if (files.length === 0) return { items: [], absent: true };
+  const meta = await agyMetadata(base, metaKey, cache);
+  const items = [];
+  const seen = new Set();
+  for (const { key, path } of files) {
+    const parts = path.split("/");
+    const sid = parts.length >= 4 ? parts[parts.length - 4] : null;
+    if (!sid) continue;
+    let entry = cache.files.get(path);
+    if (!entry || entry.key !== key) {
+      try {
+        const text = await fs.readFile(path, "utf8");
+        entry = { key, items: L.parseAgyTranscript(text, { sid }) };
+      } catch {
+        continue;
+      }
+      cache.files.set(path, entry);
+    }
+    seen.add(path);
+    const m = meta.get(sid) ?? null;
+    const title = m?.title ?? null;
+    const dir = m?.dir ?? null;
+    for (const it of L.ageOutRunning(entry.items)) {
+      items.push(it.title === title && it.dir === dir ? it : { ...it, title, dir });
+    }
+  }
+  for (const p of Array.from(cache.files.keys())) if (!seen.has(p)) cache.files.delete(p);
+  return { items: L.mergeCommands([items], 250), absent: false };
+}
+
+async function loadAll(claudeCache, agyCache) {
   const now = Date.now();
-  const keys = ["opencode", "hermes", "claude"];
-  const results = await Promise.allSettled([loadOpenCode(), loadHermes(now), loadClaude(claudeCache)]);
+  const keys = ["opencode", "hermes", "claude", "antigravity"];
+  const results = await Promise.allSettled([
+    loadOpenCode(),
+    loadHermes(now),
+    loadClaude(claudeCache),
+    loadAntigravity(agyCache),
+  ]);
   const items = [];
   const stats = {};
   const errors = [];
@@ -164,6 +249,7 @@ function sourceColor(t, source) {
   if (source === "opencode") return t.ansi6 ?? t.accent ?? t.foreground;
   if (source === "claude") return t.ansi3 ?? t.accent ?? t.foreground;
   if (source === "hermes") return t.ansi5 ?? t.accent ?? t.foreground;
+  if (source === "antigravity") return t.ansi4 ?? t.accent ?? t.foreground;
   return t.accent ?? t.foreground;
 }
 
@@ -215,6 +301,7 @@ export default class CmdLog extends View {
     this.expandedId = this.isWindow && typeof this.p.focus === "string" ? this.p.focus : null;
     this.copied = null;
     this.claudeCache = new Map();
+    this.agyCache = { files: new Map(), meta: null, metaKey: null };
     this.size = null;
     this.scroll = this.isWindow ? ScrollHandle.new() : null;
     this.pendingFocusScroll = Boolean(this.isWindow && this.expandedId);
@@ -252,7 +339,7 @@ export default class CmdLog extends View {
     cx.spawn(async (acx) => {
       let result;
       try {
-        result = await loadAll(this.claudeCache);
+        result = await loadAll(this.claudeCache, this.agyCache);
       } catch (e) {
         result = { items: this.items, stats: this.stats, errors: [`cmdlog: ${firstLine(e?.message ?? e)}`], now: Date.now() };
       }

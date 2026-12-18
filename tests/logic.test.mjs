@@ -4,7 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   stripAnsi, normalizeTs, cleanOutput, clipTail, shortHash,
-  parseOpenCodeRows, parseHermesRows, parseClaudeTranscript,
+  parseOpenCodeRows, parseHermesRows, parseClaudeTranscript, parseAgyTranscript, fileUriToPath,
   ageOutRunning, mergeCommands, filterCommands, summarize,
   matchTerminalForItem, terminalMatcher, matchesTerminal,
   formatAgo, formatDuration, oneLine, baseName,
@@ -207,6 +207,141 @@ test("parseClaudeTranscript ignores malformed lines and non-Bash tools", () => {
   const text = "garbage\n" + claudeLine({ type: "assistant", message: { content: [{ type: "tool_use", id: "x", name: "Write", input: { command: "nope" } }] } });
   assert.deepEqual(parseClaudeTranscript(text, {}), []);
   assert.deepEqual(parseClaudeTranscript(null, {}), []);
+});
+
+// ------------------------------------------------------------- Antigravity
+
+function agyLine(obj) { return JSON.stringify(obj); }
+
+test("parseAgyTranscript pairs run_command calls with positional GENERIC results", () => {
+  const now = Date.parse("2026-12-18T10:10:00Z");
+  const text = [
+    agyLine({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", source_x: 1, created_at: "2026-12-18T10:00:00Z", content: "fix it" }),
+    agyLine({ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", created_at: "2026-12-18T10:00:00Z", tool_calls: [
+      { name: "run_command", args: { CommandLine: "ls -la\n", toolSummary: "List files" } },
+      { name: "read_file", args: { Path: "/repo/a" } },
+      { name: "run_command", args: { CommandLine: "make test" } },
+    ] }),
+    agyLine({ step_index: 2, source: "MODEL", type: "GENERIC", status: "DONE", created_at: "2026-12-18T10:00:01Z",
+      content: "Created At: 2026-12-18T19:00:01+09:00\nCompleted At: 2026-12-18T19:00:02+09:00\nCommand exited with code 0.\n\nCommand output:\n\u001b[32mfile a\u001b[0m\n" }),
+    agyLine({ step_index: 3, source: "MODEL", type: "GENERIC", status: "DONE", created_at: "2026-12-18T10:00:01Z",
+      content: "Created At: 2026-12-18T19:00:01+09:00\nCompleted At: 2026-12-18T19:00:02+09:00\nShowing lines 1-2 of 2\n1: x" }),
+    agyLine({ step_index: 4, source: "MODEL", type: "GENERIC", status: "DONE", created_at: "2026-12-18T10:00:03Z",
+      content: "Created At: 2026-12-18T19:00:02+09:00\nCompleted At: 2026-12-18T19:00:03+09:00\nCommand exited with code 2.\n\nCommand output:\nboom" }),
+    "not json at all",
+  ].join("\n") + "\n";
+  const items = parseAgyTranscript(text, { sid: "conv-1", title: "Fix build", dir: "/repo", now });
+  assert.equal(items.length, 2);
+  const [a, b] = items;
+  assert.equal(a.id, "antigravity:conv-1:1:0");
+  assert.equal(a.uid, "conv-1:1:0");
+  assert.equal(a.source, "antigravity");
+  assert.equal(a.sid, "conv-1");
+  assert.equal(a.title, "Fix build");
+  assert.equal(a.dir, "/repo");
+  assert.equal(a.command, "ls -la");
+  assert.equal(a.desc, "List files");
+  assert.equal(a.ts, Date.parse("2026-12-18T10:00:00Z"));
+  assert.equal(a.status, "ok");
+  assert.equal(a.exit, 0);
+  assert.equal(a.durationMs, 1000);
+  assert.equal(a.output, "file a");
+  assert.equal(b.id, "antigravity:conv-1:1:2");
+  assert.equal(b.command, "make test");
+  assert.equal(b.status, "error");
+  assert.equal(b.exit, 2);
+  assert.equal(b.durationMs, 1000);
+  assert.equal(b.output, "boom");
+});
+
+test("parseAgyTranscript handles background tasks, cancellations, exit_code fields and dangling calls", () => {
+  const now = Date.parse("2026-12-18T10:10:00Z");
+  const text = [
+    agyLine({ step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-12-18T10:05:00Z", tool_calls: [
+      { name: "run_command", args: { CommandLine: "sleep 99" } },
+      { name: "run_command", args: { CommandLine: "echo hi" } },
+      { name: "read_file", args: {} },
+      { name: "run_command", args: { CommandLine: "   " } },
+    ] }),
+    // background task: no exit code, status RUNNING, log output only
+    agyLine({ step_index: 2, type: "GENERIC", status: "RUNNING", created_at: "2026-12-18T10:05:01Z",
+      content: "Created At: 2026-12-18T19:05:01+09:00\nCompleted At: 2026-12-18T19:05:01+09:00\nTool is running as a background task with task id: conv-1/task-14\nTask Description: sleep 99\nTask logs are available at: file:///tmp/task-14.log\nLog output:\n<truncated 2 lines>\nline one\n" }),
+    // exit_code field without "Command exited with code" text
+    agyLine({ step_index: 3, type: "GENERIC", status: "DONE", exit_code: 7, created_at: "2026-12-18T10:05:04Z",
+      content: "Created At: 2026-12-18T19:05:02+09:00\nCompleted At: 2026-12-18T19:05:04+09:00\nSomething broke\n\nCommand output:\nerr detail" }),
+    agyLine({ step_index: 4, type: "GENERIC", status: "DONE", created_at: "2026-12-18T10:05:04Z",
+      content: "Created At: 2026-12-18T19:05:02+09:00\nCompleted At: 2026-12-18T19:05:04+09:00\nShowing lines 1-1 of 1" }),
+    // next step: canceled + exit_code 0 + no output
+    agyLine({ step_index: 5, type: "PLANNER_RESPONSE", created_at: "2026-12-18T10:06:00Z", tool_calls: [
+      { name: "run_command", args: { CommandLine: "sleep 5" } },
+      { name: "run_command", args: { CommandLine: "true" } },
+    ] }),
+    agyLine({ step_index: 6, type: "GENERIC", status: "DONE", created_at: "2026-12-18T10:06:02Z",
+      content: "Created At: 2026-12-18T19:06:00+09:00\nCompleted At: 2026-12-18T19:06:02+09:00\nStep was canceled" }),
+    agyLine({ step_index: 7, type: "GENERIC", status: "DONE", exit_code: 0, created_at: "2026-12-18T10:06:02Z",
+      content: "Created At: 2026-12-18T19:06:00+09:00\nCompleted At: 2026-12-18T19:06:01+09:00\nCommand exited with code 0.\n\nNo output from the command." }),
+    // dangling call (transcript ends mid-run)
+    agyLine({ step_index: 8, type: "PLANNER_RESPONSE", created_at: "2026-12-18T10:09:50Z", tool_calls: [
+      { name: "run_command", args: { CommandLine: "npm test" } },
+    ] }),
+  ].join("\n");
+  const items = parseAgyTranscript(text, { sid: "conv-2", now });
+  assert.equal(items.length, 5);
+  const [bg, echoHi, canceled, ran, dangling] = items;
+  assert.equal(bg.command, "sleep 99");
+  assert.equal(bg.status, "running");
+  assert.equal(bg.exit, null);
+  assert.equal(bg.durationMs, null);
+  assert.equal(bg.output, "<truncated 2 lines>\nline one");
+  assert.equal(echoHi.command, "echo hi");
+  assert.equal(echoHi.status, "error");
+  assert.equal(echoHi.exit, 7);
+  assert.equal(echoHi.durationMs, 2000);
+  assert.equal(echoHi.output, "err detail");
+  assert.equal(canceled.command, "sleep 5");
+  assert.equal(canceled.status, "error");
+  assert.equal(canceled.exit, null);
+  assert.equal(canceled.durationMs, 2000);
+  assert.equal(canceled.output, null);
+  assert.equal(ran.command, "true");
+  assert.equal(ran.status, "ok");
+  assert.equal(ran.exit, 0);
+  assert.equal(ran.durationMs, 1000);
+  assert.equal(ran.output, null); // "No output from the command."
+  assert.equal(dangling.command, "npm test");
+  assert.equal(dangling.status, "running");
+  assert.equal(dangling.output, null);
+
+  // 20 minutes later running calls with no exit are "unknown"
+  const stale = parseAgyTranscript(text, { sid: "conv-2", now: now + 20 * 60 * 1000 });
+  assert.equal(stale.find((i) => i.command === "npm test").status, "unknown");
+  assert.equal(stale.find((i) => i.command === "sleep 99").status, "unknown");
+  assert.equal(stale.find((i) => i.command === "echo hi").status, "error");
+});
+
+test("parseAgyTranscript handles empty or malformed input and blank metadata", () => {
+  assert.deepEqual(parseAgyTranscript(null, {}), []);
+  assert.deepEqual(parseAgyTranscript("", {}), []);
+  assert.deepEqual(parseAgyTranscript("garbage\n[]\n", {}), []);
+  const one = parseAgyTranscript(
+    agyLine({ step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-12-18T10:00:00Z", tool_calls: [{ name: "run_command", args: { CommandLine: "pwd" } }] }) + "\n" +
+    agyLine({ step_index: 2, type: "GENERIC", status: "DONE", created_at: "2026-12-18T10:00:00Z", content: "Created At: 2026-12-18T10:00:00Z\nCompleted At: 2026-12-18T10:00:00Z\nCommand exited with code 0.\n\nCommand output:\n/repo\n" }),
+    { now: Date.parse("2026-12-18T10:00:05Z") }
+  );
+  assert.equal(one.length, 1);
+  assert.equal(one[0].id, "antigravity:agy:1:0");
+  assert.equal(one[0].title, null);
+  assert.equal(one[0].dir, null);
+  assert.equal(one[0].durationMs, 0);
+  assert.equal(one[0].output, "/repo");
+});
+
+test("fileUriToPath decodes file URIs and ignores other strings", () => {
+  assert.equal(fileUriToPath("file:///Users/smjeong/jesomi"), "/Users/smjeong/jesomi");
+  assert.equal(fileUriToPath("file:///Users/me/My%20Repo"), "/Users/me/My Repo");
+  assert.equal(fileUriToPath("https://example.com/x"), null);
+  assert.equal(fileUriToPath(null), null);
+  assert.equal(fileUriToPath(""), null);
 });
 
 // ------------------------------------------------------- merge / filter / stats

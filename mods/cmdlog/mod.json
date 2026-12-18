@@ -12,7 +12,7 @@
       "title": "Open agent command history",
       "command": "mod.open",
       "args": { "name": "cmdlog" },
-      "words": "cmdlog commands history shell terminal agent opencode claude hermes 실행 명령어 히스토리 커맨드"
+      "words": "cmdlog commands history shell terminal agent opencode claude hermes antigravity agy 실행 명령어 히스토리 커맨드"
     }
   ]
 }

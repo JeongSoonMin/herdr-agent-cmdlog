@@ -2,8 +2,8 @@
 // transcripts/SQLite rows, filtering, terminal matching and display formatting.
 // No herdr/fs imports here, so everything is unit-testable under plain Node.
 
-export const SOURCE_LABELS = { opencode: "OpenCode", claude: "Claude Code", hermes: "Hermes", codex: "Codex" };
-export const SOURCE_ORDER = ["opencode", "claude", "hermes"];
+export const SOURCE_LABELS = { opencode: "OpenCode", claude: "Claude Code", hermes: "Hermes", antigravity: "Antigravity" };
+export const SOURCE_ORDER = ["opencode", "claude", "hermes", "antigravity"];
 
 // ------------------------------------------------------------------ text utils
 
@@ -237,6 +237,127 @@ export function parseClaudeTranscript(text, meta = {}) {
       output: res ? cleanOutput(res.output) : null,
     });
   });
+  return out;
+}
+
+// ------------------------------------------------------- Antigravity (agy)
+
+function pendingAgeStatus(ts, now) {
+  return ts && now - ts < 15 * 60 * 1000 && now - ts >= -60 * 1000 ? "running" : "unknown";
+}
+
+/** "file:///Users/me/My%20Repo" -> "/Users/me/My Repo"; anything else -> null. */
+export function fileUriToPath(uri) {
+  if (typeof uri !== "string" || !uri.startsWith("file://")) return null;
+  let p = uri.slice("file://".length);
+  try { p = decodeURIComponent(p); } catch { /* keep raw */ }
+  return p || null;
+}
+
+function agyOutput(content, background) {
+  const marker = "Command output:\n";
+  const i = content.indexOf(marker);
+  if (i >= 0) return content.slice(i + marker.length);
+  if (background) {
+    const j = content.indexOf("Log output:\n");
+    if (j >= 0) return content.slice(j + "Log output:\n".length);
+  }
+  return null;
+}
+
+/**
+ * Antigravity CLI (agy) `transcript_full.jsonl` text -> commands.
+ * A PLANNER_RESPONSE step carries `tool_calls`; the consecutive GENERIC steps
+ * that follow are their results, one per call in the same order. Only
+ * `run_command` calls count as commands, but every call consumes a result so
+ * positions stay aligned. Exit codes come from `exit_code` or the
+ * "Command exited with code N." line in the result text.
+ */
+export function parseAgyTranscript(text, meta = {}) {
+  const now = meta.now ?? Date.now();
+  const sid = meta.sid ?? null;
+  const title = meta.title ?? null;
+  const dir = meta.dir ?? null;
+  const pending = [];
+  const out = [];
+
+  const makeItem = (e, res) => {
+    let status;
+    let exit = null;
+    let durationMs = null;
+    let output = null;
+    if (res) {
+      const content = typeof res.content === "string" ? res.content : "";
+      const m = /Command exited with code\s+(-?\d+)/i.exec(content);
+      if (res.exit_code != null && Number.isFinite(Number(res.exit_code))) exit = Math.trunc(Number(res.exit_code));
+      else if (m) exit = Number(m[1]);
+      const background = exit == null && /background task/i.test(content);
+      const canceled = exit == null && /Step was canceled/i.test(content);
+      if (exit != null) status = exit === 0 ? "ok" : "error";
+      else if (canceled) status = "error";
+      else status = pendingAgeStatus(e.ts, now); // still running or dangling
+      if (exit != null || canceled) {
+        const c = /Created At:\s*([^\n]+)/.exec(content);
+        const d = /Completed At:\s*([^\n]+)/.exec(content);
+        const cts = c ? normalizeTs(c[1].trim()) : 0;
+        const dts = d ? normalizeTs(d[1].trim()) : 0;
+        if (cts && dts && dts >= cts) durationMs = dts - cts;
+        else {
+          const rts = normalizeTs(res.created_at);
+          if (rts && e.ts && rts >= e.ts) durationMs = rts - e.ts;
+        }
+      }
+      output = cleanOutput(agyOutput(content, background));
+    } else {
+      status = pendingAgeStatus(e.ts, now);
+    }
+    const uid = `${sid ?? "agy"}:${e.step}:${e.idx}`;
+    return {
+      id: `antigravity:${uid}`, uid, source: "antigravity", sid, ts: e.ts,
+      command: e.command, title, desc: e.desc, dir, status, exit, durationMs, output,
+    };
+  };
+
+  const flushPending = () => {
+    while (pending.length) {
+      const e = pending.shift();
+      if (e.isRun) out.push(makeItem(e, null));
+    }
+  };
+
+  const lines = String(text ?? "").split("\n");
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li];
+    if (!line.trim()) continue;
+    let o;
+    try { o = JSON.parse(line); } catch { continue; }
+    if (!o || typeof o !== "object") continue;
+    if (o.type === "PLANNER_RESPONSE" && Array.isArray(o.tool_calls) && o.tool_calls.length > 0) {
+      flushPending();
+      const ts = normalizeTs(o.created_at);
+      const step = o.step_index != null ? o.step_index : li;
+      o.tool_calls.forEach((tc, idx) => {
+        const name = tc && typeof tc.name === "string" ? tc.name : "";
+        const args = tc && tc.args && typeof tc.args === "object" ? tc.args : {};
+        const rawCmd = args.CommandLine ?? args.command;
+        const command = typeof rawCmd === "string" ? rawCmd.replace(/\s+$/, "") : "";
+        if (name !== "run_command" || !command.trim() || !ts) { pending.push({ isRun: false }); return; }
+        pending.push({
+          isRun: true, command, ts, step, idx,
+          desc: typeof args.toolSummary === "string" && args.toolSummary ? args.toolSummary : null,
+        });
+      });
+      continue;
+    }
+    if (o.type === "GENERIC" && pending.length > 0) {
+      const e = pending.shift();
+      if (!e || !e.isRun) continue;
+      // A non-result GENERIC step (no "Created At" header) leaves the call unresolved.
+      out.push(makeItem(e, typeof o.content === "string" && o.content.includes("Created At:") ? o : null));
+    }
+  }
+  flushPending();
+  out.sort((a, b) => (a.ts || 0) - (b.ts || 0));
   return out;
 }
 
