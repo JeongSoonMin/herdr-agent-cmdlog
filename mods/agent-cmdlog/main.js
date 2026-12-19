@@ -1,6 +1,6 @@
-// Agent Commands (agent-cmdlog): shell command history for coding agents. Mount
-// it as a sidebar block, a full window overlay, or — with props.panel — as a
-// layout panel beside the panes (the panel form drops the window chrome).
+// Agent Commands (agent-cmdlog): shell command history for coding agents.
+// Mount it as a layout panel beside the panes (props.panel) or as the palette
+// window overlay (props.overlay); the panel form drops the window chrome.
 // Sources: OpenCode (opencode.db), Claude Code (projects/*.jsonl), Hermes
 // (state.db) and Antigravity transcripts. Read-only: nothing is modified.
 import * as fs from "fs/promises";
@@ -346,8 +346,6 @@ export default class CmdLog extends View {
   init(_props, cx) {
     this.p = props() ?? {};
     this.isWindow = Boolean(this.p.overlay);
-    this.isPanel = Boolean(this.p.panel);
-    this.isFull = this.isWindow || this.isPanel;
     this.items = [];
     this.stats = {};
     this.errors = [];
@@ -357,21 +355,18 @@ export default class CmdLog extends View {
     this.query = "";
     this.source = "all";
     this.scope = "all";
-    this.expandedId = this.isFull && typeof this.p.focus === "string" ? this.p.focus : null;
+    this.expandedId = typeof this.p.focus === "string" ? this.p.focus : null;
     this.copied = null;
     this.claudeCache = new Map();
     this.agyCache = { files: new Map(), meta: null, metaKey: null };
-    this.size = null;
-    this.scroll = this.isFull ? ScrollHandle.new() : null;
-    this.pendingFocusScroll = Boolean(this.isFull && this.expandedId);
-    if (this.isFull) {
-      this.search = InputState.new({ placeholder: "Search commands, projects, sessions…" });
-      this.search.on("change", (_e, cx) => {
-        this.query = this.search.value();
-        cx.notify();
-      });
-      this.handle = cx.focus_handle();
-    }
+    this.scroll = ScrollHandle.new();
+    this.pendingFocusScroll = Boolean(this.expandedId);
+    this.search = InputState.new({ placeholder: "Search commands, projects, sessions…" });
+    this.search.on("change", (_e, cx) => {
+      this.query = this.search.value();
+      cx.notify();
+    });
+    this.handle = cx.focus_handle();
     if (checking()) return;
     if (this.isWindow) {
       cx.timer.after(120, () => {
@@ -429,10 +424,10 @@ export default class CmdLog extends View {
 
   computeView() {
     const ts = terminals();
-    const matcher = this.isFull ? L.terminalMatcher(this.focusedTerminalAddress(), ts) : null;
+    const matcher = L.terminalMatcher(this.focusedTerminalAddress(), ts);
     // Terminal scope first, then search, then source tab: the source tab counts
     // always describe exactly the set "All sources" would show right now.
-    const activeScope = this.isFull && this.scope === "terminal" && matcher ? "terminal" : "all";
+    const activeScope = this.scope === "terminal" && matcher ? "terminal" : "all";
     if (this.scope !== activeScope) this.scope = activeScope;
     const termScope = activeScope === "terminal";
     let scoped = L.filterCommands(this.items, { query: this.query, source: "all" });
@@ -482,7 +477,7 @@ export default class CmdLog extends View {
   openTerminal(address) {
     if (this.p.overlay) {
       try { closeOverlay(this.p.overlay); } catch { /* already closed */ }
-    } else if (this.isPanel) {
+    } else if (this.p.panel) {
       try { run("layout.hide", { id: "panel" }); } catch { /* panel already hidden */ }
     }
     try { run("pane.focus", { terminal: address }); } catch { /* terminal vanished */ }
@@ -502,56 +497,6 @@ export default class CmdLog extends View {
       .hover((s) => s.opacity(0.88)).tooltip(tip)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_click((_e, cx) => { cx.stopPropagation?.(); onClick(_e, cx); }).child(label);
-  }
-
-  // ---------------------------------------------------------------- sidebar
-
-  renderSidebar(t) {
-    const mono = settings().font_family ?? "JetBrains Mono";
-    const stats = L.summarize(this.items);
-    const height = this.size?.height ?? 168;
-    const maxRows = Math.max(2, Math.min(12, Math.floor((height - 34) / 21)));
-    const rows = this.items.slice(0, maxRows);
-
-    const header = h_flex().id("agent-cmdlog-head").flex_none().h(26).px(8).mx(8).mt(2).items_center().justify_between()
-      .text_size(11.5).font_medium().text_color(t.dim)
-      .tooltip("Agent Commands — the ↗ button opens the full history window (most recent 300 loaded)")
-      .child(h_flex().gap(6).min_w(0).items_center()
-        .child("Commands")
-        .child(div().text_size(11).truncate().text_color(this.items.length ? t.muted : t.dim)
-          .child(!this.loaded ? "loading…" : stats.total === 0 ? "none yet" : windowSummary(stats))))
-      .child(h_flex().gap(2).flex_none().items_center()
-        .child(this.iconButton(t, "agent-cmdlog-refresh", this.loading ? "·" : "↻", "Refresh command history", (_e, cx) => this.refresh(cx)))
-        .child(this.iconButton(t, "agent-cmdlog-open", "↗", "Open the full Agent Commands window", () => this.openHistory(null))));
-
-    const body = rows.length === 0
-      ? v_flex().flex_1().min_h(0).px(14).py(6).justify_center()
-          .child(div().text_size(11).text_color(t.dim)
-            .child(!this.loaded ? "Loading agent commands…" : this.errors.length ? this.errors[0] : "No agent shell commands found."))
-      : v_flex().id("agent-cmdlog-rows").flex_1().min_h(0).px(8).pb(6).gap(1).overflow_y_scrollbar().mode("hover")
-          .children(rows.map((it) => {
-            const c = statusColor(t, it.status);
-            return h_flex().id(`agent-cmdlog-row-${L.shortHash(it.id)}`).h(20).flex_none().px(4).gap(6).items_center().rounded(5)
-              .tooltip(`${[L.formatDateTime(it.ts), `${L.SOURCE_LABELS[it.source] ?? it.source}${it.dir ? " · " + it.dir : ""}`].filter(Boolean).join(" · ")}\n${it.command}`)
-              .child(div().w(6).h(6).flex_none().rounded(3).bg(c)
-                .when(it.status === "running", (el) => el.loop("opacity", { from: 0.35, to: 1, period: 900 })))
-              .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(10.5)
-                .text_color(it.status === "error" ? (t.ansi1 ?? t.foreground) : t.foreground)
-                .child(L.oneLine(it.command, 120)))
-              .child(div().flex_none().text_size(10).text_color(t.dim).child(L.formatAgo(it.ts, Date.now())));
-          }));
-
-    return v_flex().id("agent-cmdlog-sidebar").size_full().min_h(0)
-      .on_size_change((size, cx) => {
-        const zoom = settings().zoom || 1;
-        const h = Math.round(size.height / zoom);
-        if (h > 0 && Math.abs(h - (this.size?.height ?? 0)) >= 2) {
-          this.size = { height: h };
-          cx.notify();
-        }
-      })
-      .child(header)
-      .child(body);
   }
 
   // ----------------------------------------------------------------- window
@@ -758,6 +703,6 @@ export default class CmdLog extends View {
 
   render(cx) {
     const t = theme();
-    return this.isFull ? this.renderWindow(t) : this.renderSidebar(t);
+    return this.renderWindow(t);
   }
 }
