@@ -1,6 +1,8 @@
-// Agent Commands (agent-cmdlog): a sidebar feed and full history window for shell
-// commands that coding agents ran. Sources: OpenCode (opencode.db), Claude Code
-// (projects/*.jsonl) and Hermes (state.db). Read-only: nothing is modified.
+// Agent Commands (agent-cmdlog): shell command history for coding agents. Mount
+// it as a sidebar block, a full window overlay, or — with props.panel — as a
+// layout panel beside the panes (the panel form drops the window chrome).
+// Sources: OpenCode (opencode.db), Claude Code (projects/*.jsonl), Hermes
+// (state.db) and Antigravity transcripts. Read-only: nothing is modified.
 import * as fs from "fs/promises";
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, ScrollHandle } from "gpui-base";
@@ -344,6 +346,8 @@ export default class CmdLog extends View {
   init(_props, cx) {
     this.p = props() ?? {};
     this.isWindow = Boolean(this.p.overlay);
+    this.isPanel = Boolean(this.p.panel);
+    this.isFull = this.isWindow || this.isPanel;
     this.items = [];
     this.stats = {};
     this.errors = [];
@@ -353,14 +357,14 @@ export default class CmdLog extends View {
     this.query = "";
     this.source = "all";
     this.scope = "all";
-    this.expandedId = this.isWindow && typeof this.p.focus === "string" ? this.p.focus : null;
+    this.expandedId = this.isFull && typeof this.p.focus === "string" ? this.p.focus : null;
     this.copied = null;
     this.claudeCache = new Map();
     this.agyCache = { files: new Map(), meta: null, metaKey: null };
     this.size = null;
-    this.scroll = this.isWindow ? ScrollHandle.new() : null;
-    this.pendingFocusScroll = Boolean(this.isWindow && this.expandedId);
-    if (this.isWindow) {
+    this.scroll = this.isFull ? ScrollHandle.new() : null;
+    this.pendingFocusScroll = Boolean(this.isFull && this.expandedId);
+    if (this.isFull) {
       this.search = InputState.new({ placeholder: "Search commands, projects, sessions…" });
       this.search.on("change", (_e, cx) => {
         this.query = this.search.value();
@@ -425,10 +429,10 @@ export default class CmdLog extends View {
 
   computeView() {
     const ts = terminals();
-    const matcher = this.isWindow ? L.terminalMatcher(this.focusedTerminalAddress(), ts) : null;
+    const matcher = this.isFull ? L.terminalMatcher(this.focusedTerminalAddress(), ts) : null;
     // Terminal scope first, then search, then source tab: the source tab counts
     // always describe exactly the set "All sources" would show right now.
-    const activeScope = this.isWindow && this.scope === "terminal" && matcher ? "terminal" : "all";
+    const activeScope = this.isFull && this.scope === "terminal" && matcher ? "terminal" : "all";
     if (this.scope !== activeScope) this.scope = activeScope;
     const termScope = activeScope === "terminal";
     let scoped = L.filterCommands(this.items, { query: this.query, source: "all" });
@@ -476,8 +480,10 @@ export default class CmdLog extends View {
   }
 
   openTerminal(address) {
-    if (this.isWindow && this.p.overlay) {
+    if (this.p.overlay) {
       try { closeOverlay(this.p.overlay); } catch { /* already closed */ }
+    } else if (this.isPanel) {
+      try { run("layout.hide", { id: "panel" }); } catch { /* panel already hidden */ }
     }
     try { run("pane.focus", { terminal: address }); } catch { /* terminal vanished */ }
   }
@@ -654,7 +660,7 @@ export default class CmdLog extends View {
         .child(!this.loaded ? "loading…" : stats.total === 0 ? "nothing yet" : windowSummary(stats)))
       .child(div().flex_1())
       .child(this.iconButton(t, "agent-cmdlog-win-refresh", this.loading ? "·" : "↻", "Refresh now", (_e, cx) => this.refresh(cx)))
-      .child(this.iconButton(t, "agent-cmdlog-win-close", "×", "Close (Esc)", () => close()));
+      .when(this.isWindow, (el) => el.child(this.iconButton(t, "agent-cmdlog-win-close", "×", "Close (Esc)", () => close())));
 
     const searchRow = h_flex().gap(6).items_center()
       .on_mouse_down("left", (_e, cx) => {
@@ -732,16 +738,17 @@ export default class CmdLog extends View {
         .when(this.errors.length > 0, (el) => el.text_color(t.ansi1 ?? t.blocked))
         .tooltip(this.errors.length > 0 ? this.errors.join("\n") : "Sources: OpenCode, Claude Code, Hermes, Antigravity")
         .child(footerLeft))
-      .child(div().flex_none().child(`${list.length} shown · click a command to expand · Esc to close`));
+      .child(div().flex_none().child(`${list.length} shown · click a command to expand${this.isWindow ? " · Esc to close" : ""}`));
 
-    return v_flex().id("agent-cmdlog-window").track_focus(this.handle).size_full().min_h(0).p(14).gap(10)
-      .bg(t.popover).text_color(t.foreground).text_size(12.5)
-      .on_key_down((e, cx) => {
+    return v_flex().id(this.isWindow ? "agent-cmdlog-window" : "agent-cmdlog-panel").size_full().min_h(0).p(14).gap(10)
+      .when(this.isWindow, (el) => el.track_focus(this.handle).bg(t.popover))
+      .text_color(t.foreground).text_size(12.5)
+      .when(this.isWindow, (el) => el.on_key_down((e, cx) => {
         if (e.key === "escape") {
           cx.stop_propagation();
           close();
         }
-      })
+      }))
       .child(header)
       .child(searchRow)
       .children(chipRows)
@@ -751,6 +758,6 @@ export default class CmdLog extends View {
 
   render(cx) {
     const t = theme();
-    return this.isWindow ? this.renderWindow(t) : this.renderSidebar(t);
+    return this.isFull ? this.renderWindow(t) : this.renderSidebar(t);
   }
 }

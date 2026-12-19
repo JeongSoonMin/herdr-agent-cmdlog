@@ -1,8 +1,8 @@
 # herdr-agent-cmdlog
 
-**Agent Commands** for [Herdr](https://herdr.dev): a live history of the shell commands your coding agents ran — OpenCode, Claude Code, Hermes and Antigravity (`agy`) — in one sidebar feed and one searchable window, without touching their databases or transcripts.
+**Agent Commands** for [Herdr](https://herdr.dev): a live history of the shell commands your coding agents ran — OpenCode, Claude Code, Hermes and Antigravity (`agy`) — in one sidebar feed, one searchable window or one side panel, without touching their databases or transcripts.
 
-![Agent Commands window and sidebar block](preview.png)
+![Agent Commands side panel and sidebar block](preview.png)
 
 ## Quick Install (via Herdr Agent)
 
@@ -27,6 +27,18 @@ Ask your agent inside Herdr:
    ```
 
    The layout reloads as soon as the file is saved. Without a layout block, the command palette entry (*Open agent command history*) still opens the full window.
+
+   Or mount it as a side panel next to the panes, the way Herdr's Files and Changes panels work — put the block in your layout's panel stack (the one the tab bar's panel buttons switch between):
+
+   ```json
+   {
+     "id": "commands",
+     "type": "block",
+     "content": { "mod": "agent-cmdlog", "props": { "panel": true } }
+   }
+   ```
+
+   `props: { "panel": true }` renders the full history UI (search, terminal and source tabs, list, expandable rows) inside the panel, without the overlay window's chrome: no `×`/Esc close (the tab bar button toggles the panel), no floating background, no focus capture. *Show terminal* hides the panel first, then focuses the pane. Terminal-scope tabs, search and scrolling behave exactly as in the window.
 3. Verify: `herdr-app check ~/.config/herdr-app/mods/agent-cmdlog`
 
 ## Features

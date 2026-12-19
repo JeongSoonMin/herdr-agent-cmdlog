@@ -2,7 +2,7 @@
 
 A live history of the shell commands your coding agents ran. OpenCode, Claude Code, Hermes and Antigravity (`agy`) all keep their own transcripts in different formats; this mod reads them read-only, normalises every shell tool call into one row (command, exit code, duration, output tail, folder, session title), and shows the merged timeline in a compact sidebar block and a searchable window. Clicking a row expands the full command and captured output, and a command whose agent terminal is still open in Herdr can jump straight back to that pane.
 
-![Agent Commands window and sidebar block](preview.png)
+![Agent Commands side panel and sidebar block](preview.png)
 
 ## What you see
 
@@ -60,6 +60,7 @@ A live history of the shell commands your coding agents ran. OpenCode, Claude Co
 - **Refresh cadence:** each mounted view (sidebar block and every window copy) runs one `cx.timer.every(3000, …)` that calls `refresh(cx)` unless a previous load is still in flight; the window copy also skips ticks while `window()?.visible === false`. `refresh` does the I/O inside `cx.spawn(async acx => …)`, assigns items/stats/errors/updatedAt, and notifies through the spawned context. The window also accepts an optional `focus` row-id prop and, after the first load, scrolls that row into view with `ScrollHandle.scroll_to_item`.
 - **Check guard:** `init()` returns before scheduling timers when `checking()` is true, so `herdr-app check` runs cleanly without a window (`window()` is null during checks). `close()` releases the `InputState` and `ScrollHandle` before dropping the references.
 - **Overlay plumbing:** the window is opened with `openOverlay({mod: "agent-cmdlog", kind: "window", key: "agent-cmdlog-history", width: 760, height: 640})`; every interactive element calls `cx.stop_propagation()` on mouse-down and click so the floating window does not start a drag, and Esc is handled on the tracked root focus handle. Copying uses `cx.write_to_clipboard` plus a 1.5 s `cx.timer.after` to clear the transient label.
+- **Panel mount:** `props: {panel: true}` on a layout block renders the same full UI inside a layout panel (e.g. the Files/Changes panel stack that the tab bar's panel buttons switch between) with the window chrome dropped: no `×` button, no Esc handling, no popover background and no root focus capture (the root id becomes `agent-cmdlog-panel`), the footer drops `· Esc to close`, and *Show terminal* hides the panel (`layout.hide {id: "panel"}`) before `pane.focus`. Search, terminal-scope and source tabs, expandable rows and the 3 s poll all behave as in the window; the sidebar feed form stays available for layouts that mount the block without `panel`.
 - No `keys.json` is needed; the palette entry ("Open agent command history", words include `agent-cmdlog`, `cmdlog`, `commands`, `history`, `shell`, `terminal`, `opencode`, `claude`, `hermes`, `antigravity`, `agy`, and Korean keywords) covers keyboard access.
 
 ## Rebuilding from scratch
