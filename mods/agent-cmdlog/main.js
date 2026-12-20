@@ -6,7 +6,7 @@
 import * as fs from "fs/promises";
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { agents, checking, closeOverlay, exec, focused, home, openOverlay, props, run, settings, terminals, theme, window } from "herdr";
+import { agents, checking, closeOverlay, exec, focused, home, layout, props, run, settings, terminals, theme, window } from "herdr";
 import * as L from "./logic.js";
 
 const POLL_MS = 3000;
@@ -16,7 +16,11 @@ const TRANSCRIPT_FILES = 12;
 const TRANSCRIPT_DAYS = 14;
 const OUTPUT_CHARS = 1600;
 const DISPLAY_LIMIT = 300;
-const HISTORY_KEY = "agent-cmdlog-history";
+// Transcript scans (a find/stat subprocess per source) run every 5th poll tick —
+// 15 s — while the SQLite sources keep the full 3 s cadence. New Claude/agy rows
+// appear within one scan interval; per-file content caching still skips unchanged
+// files. The first refresh always scans.
+const TRANSCRIPT_SCAN_EVERY = 5;
 
 // ------------------------------------------------------------------ loaders
 
@@ -58,8 +62,12 @@ ORDER BY m.id DESC LIMIT ${MAX_HERMES * 2}`;
 // The runtime `fs` surface has no stat (and Dirent has no isFile), so recency and
 // cache keys come from one subprocess per refresh: `sh` + find/stat where a POSIX
 // shell exists, a single PowerShell Get-Item sweep on native Windows. Probed once.
+// Git for Windows/MSYS2 puts `sh` on PATH but its POSIX tools cannot be trusted
+// with Windows paths, so the app's platform decides first — the probe only
+// separates real POSIX hosts from the rest.
 let shAvailable = null;
 async function posixSh() {
+  if (window()?.platform === "windows") return false;
   if (shAvailable === null) {
     try {
       const r = await exec("sh", ["-c", "exit 0"], { timeout: 5000 });
@@ -83,7 +91,7 @@ async function scanTranscripts(root, pattern, days, limit) {
         "sh",
         ["-c", `d="$1"; [ -d "$d" ] || exit 0
 find "$d" -type f -name "$2" -mtime -"$3" 2>/dev/null | while IFS= read -r f; do
-  s=$(stat -f '%m %z' "$f" 2>/dev/null || stat -c '%Y %s' "$f" 2>/dev/null) || continue
+  s=$(stat -c '%Y %s' "$f" 2>/dev/null || stat -f '%m %z' "$f" 2>/dev/null) || continue
   printf '%s\\t%s\\n' "$s" "$f"
 done | sort -rn | head -"$4"`, "agent-cmdlog-scan", root, pattern, String(days), String(limit)],
         { timeout: 15000 }
@@ -131,10 +139,12 @@ Get-ChildItem -LiteralPath '${root.replace(/'/g, "''")}' -Recurse -Depth 4 -File
 async function statInfo(path) {
   if (await posixSh()) {
     try {
-      const r = await exec("sh", ["-c", 'stat -f "%m %z" "$1" 2>/dev/null || stat -c "%Y %s" "$1" 2>/dev/null', "agent-cmdlog-stat", path], { timeout: 5000 });
+      // GNU stat first: on BSD `-c` is an illegal option and the fallback runs,
+      // and on GNU the BSD form would print a filesystem block before it. Only
+      // one of the two ever succeeds, so stdout is exactly "<epoch> <size>".
+      const r = await exec("sh", ["-c", 'stat -c "%Y %s" "$1" 2>/dev/null || stat -f "%m %z" "$1" 2>/dev/null', "agent-cmdlog-stat", path], { timeout: 5000 });
       if (r.code !== 0) return null;
-      const p = (r.stdout ?? "").trim().split(/\s+/);
-      return p.length >= 2 && Number.isFinite(Number(p[0])) ? { mtime: Number(p[0]), size: Number(p[1]) } : null;
+      return L.parseStatOut(r.stdout);
     } catch {
       return null;
     }
@@ -193,9 +203,14 @@ async function loadHermes(now) {
   return { items: L.parseHermesRows(calls, results ?? [], now), absent: false };
 }
 
-async function loadClaude(cache) {
+async function loadClaude(cache, doScan = true) {
   const dir = `${home()}/.claude/projects`;
-  const files = await scanTranscripts(dir, "*.jsonl", TRANSCRIPT_DAYS, TRANSCRIPT_FILES);
+  // Skipped ticks reuse the previous scan's file list; per-file caching below
+  // still avoids re-reading unchanged transcripts.
+  const files = doScan || !cache.lastFiles
+    ? await scanTranscripts(dir, "*.jsonl", TRANSCRIPT_DAYS, TRANSCRIPT_FILES)
+    : cache.lastFiles;
+  cache.lastFiles = files;
   const items = [];
   const seen = new Set();
   for (const { key, path } of files) {
@@ -240,10 +255,13 @@ async function agyMetadata(base, key, cache) {
   }
 }
 
-async function loadAntigravity(cache) {
+async function loadAntigravity(cache, doScan = true) {
   const base = `${home()}/.gemini/antigravity-cli`;
   const root = `${base}/brain`;
-  const files = await scanTranscripts(root, "transcript_full.jsonl", TRANSCRIPT_DAYS, TRANSCRIPT_FILES);
+  const files = doScan || !cache.lastFiles
+    ? await scanTranscripts(root, "transcript_full.jsonl", TRANSCRIPT_DAYS, TRANSCRIPT_FILES)
+    : cache.lastFiles;
+  cache.lastFiles = files;
   if (files.length === 0) return { items: [], absent: true };
   const metaStat = await statInfo(`${base}/cache/conversation_metadata.json`);
   const meta = await agyMetadata(base, metaStat ? `${metaStat.mtime}:${metaStat.size}` : "", cache);
@@ -275,14 +293,14 @@ async function loadAntigravity(cache) {
   return { items: L.mergeCommands([items], 250), absent: false };
 }
 
-async function loadAll(claudeCache, agyCache) {
+async function loadAll(claudeCache, agyCache, doScan = true) {
   const now = Date.now();
   const keys = ["opencode", "hermes", "claude", "antigravity"];
   const results = await Promise.allSettled([
     loadOpenCode(),
     loadHermes(now),
-    loadClaude(claudeCache),
-    loadAntigravity(agyCache),
+    loadClaude(claudeCache, doScan),
+    loadAntigravity(agyCache, doScan),
   ]);
   const items = [];
   const stats = {};
@@ -390,10 +408,13 @@ export default class CmdLog extends View {
   refresh(cx) {
     if (this.loading) return;
     this.loading = true;
+    // Transcript scans run every TRANSCRIPT_SCAN_EVERY-th tick (1 = first poll).
+    this.scanTick = (this.scanTick ?? 0) + 1;
+    const doScan = this.scanTick % TRANSCRIPT_SCAN_EVERY === 1;
     cx.spawn(async (acx) => {
       let result;
       try {
-        result = await loadAll(this.claudeCache, this.agyCache);
+        result = await loadAll(this.claudeCache, this.agyCache, doScan);
       } catch (e) {
         result = { items: this.items, stats: this.stats, errors: [`agent-cmdlog: ${firstLine(e?.message ?? e)}`], now: Date.now() };
       }
@@ -445,17 +466,6 @@ export default class CmdLog extends View {
     return { ts, matcher, termScope, scoped, counts, source, list };
   }
 
-  openHistory(focusId) {
-    openOverlay({
-      mod: "agent-cmdlog",
-      kind: "window",
-      key: HISTORY_KEY,
-      width: 760,
-      height: 640,
-      ...(focusId ? { props: { focus: focusId } } : {}),
-    });
-  }
-
   copy(cx, item, field) {
     const text = field === "output" ? (item.output ?? "") : item.command;
     if (!text) return;
@@ -478,7 +488,23 @@ export default class CmdLog extends View {
     if (this.p.overlay) {
       try { closeOverlay(this.p.overlay); } catch { /* already closed */ }
     } else if (this.p.panel) {
-      try { run("layout.hide", { id: "panel" }); } catch { /* panel already hidden */ }
+      // Hide this mod's own block — its id is whatever the layout gave it
+      // ("panel", "commands", …), so find it in the live tree instead of
+      // assuming one. Falling back to the old hard-coded id would leave the
+      // panel open under a differently named block.
+      let blockId = null;
+      try {
+        const walk = (node) => {
+          if (!node || typeof node !== "object" || blockId) return;
+          if (node.type === "block" && node.content?.mod === "agent-cmdlog" && node.id) {
+            blockId = node.id;
+            return;
+          }
+          for (const child of node.children ?? []) walk(child);
+        };
+        walk(layout());
+      } catch { /* layout unavailable */ }
+      try { run("layout.hide", { id: blockId ?? "panel" }); } catch { /* panel already hidden */ }
     }
     try { run("pane.focus", { terminal: address }); } catch { /* terminal vanished */ }
   }

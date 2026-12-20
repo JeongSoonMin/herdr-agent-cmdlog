@@ -7,7 +7,7 @@ import {
   parseOpenCodeRows, parseHermesRows, parseClaudeTranscript, parseAgyTranscript, fileUriToPath,
   ageOutRunning, mergeCommands, filterCommands, summarize,
   matchTerminalForItem, terminalMatcher, matchesTerminal, appMatchesSource,
-  formatAgo, formatDateTime, formatWhen, formatDuration, clipDetail, oneLine, baseName,
+  formatAgo, formatDateTime, formatWhen, formatDuration, clipDetail, oneLine, baseName, parseStatOut,
 } from "../mods/agent-cmdlog/logic.js";
 
 // ------------------------------------------------------------------ utilities
@@ -575,4 +575,17 @@ test("baseName returns the last path segment", () => {
   assert.equal(baseName("C:\\Users\\me\\repo\\"), "repo");
   assert.equal(baseName("/"), "");
   assert.equal(baseName(""), "");
+});
+
+test("parseStatOut reads the one-line stat output and rejects anything else", () => {
+  // GNU `stat -c '%Y %s'` and BSD `stat -f '%m %z'` both print "<epoch> <size>";
+  // the callers try GNU first so a mis-probed dialect can still leak its
+  // filesystem-block output, which must parse as null rather than NaN numbers.
+  assert.deepEqual(parseStatOut("1766054342 20480\n"), { mtime: 1766054342, size: 20480 });
+  assert.deepEqual(parseStatOut("  1766054342   20480  "), { mtime: 1766054342, size: 20480 });
+  assert.equal(parseStatOut(""), null);
+  assert.equal(parseStatOut(null), null);
+  assert.equal(parseStatOut("File: \"/etc/hosts\"\n  ID: 8fc3862c4d3e73e4\n"), null);
+  assert.equal(parseStatOut("1766054342"), null);
+  assert.equal(parseStatOut("abc def"), null);
 });

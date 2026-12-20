@@ -634,3 +634,18 @@ export function baseName(path) {
   const parts = String(path ?? "").split(/[\\/]/).filter(Boolean);
   return parts.length ? parts[parts.length - 1] : "";
 }
+
+/**
+ * Parses `stat` output into {mtime, size}. The callers run
+ * `stat -c "%Y %s" || stat -f "%m %z"` (GNU first, BSD fallback), so on both
+ * dialects stdout is exactly "<epoch seconds> <size>" — but anything else
+ * (stray filesystem-block lines from a mis-probed dialect, empty output)
+ * yields null instead of NaN numbers.
+ */
+export function parseStatOut(stdout) {
+  const p = String(stdout ?? "").trim().split(/\s+/);
+  if (p.length < 2) return null;
+  const mtime = Number(p[0]);
+  const size = Number(p[1]);
+  return Number.isFinite(mtime) && Number.isFinite(size) ? { mtime, size } : null;
+}
