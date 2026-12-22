@@ -2,7 +2,9 @@
 
 **Agent Commands** for [Herdr](https://herdr.dev): a live history of the shell commands your coding agents ran — OpenCode, Claude Code, Hermes and Antigravity (`agy`) — in a side panel beside the panes or in one searchable window, without touching their databases or transcripts.
 
-![Agent Commands side panel and window](preview.png)
+![Agent Commands intro card](preview.png)
+
+*The image above is the intro card — headline, feature pills and a live screenshot — and the preview the Herdr gallery shows.*
 
 ## Quick Install (via Herdr Agent)
 
