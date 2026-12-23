@@ -7,7 +7,7 @@ import {
   parseOpenCodeRows, parseHermesRows, parseClaudeTranscript, parseAgyTranscript, fileUriToPath,
   ageOutRunning, mergeCommands, filterCommands, summarize,
   matchTerminalForItem, terminalMatcher, matchesTerminal, appMatchesSource,
-  formatAgo, formatDateTime, formatWhen, formatDuration, clipDetail, oneLine, baseName, parseStatOut,
+  formatAgo, formatDateTime, formatWhen, formatDuration, clipDetail, oneLine, baseName, parseStatOut, isModVisibleInLayout,
 } from "../mods/agent-cmdlog/logic.js";
 
 // ------------------------------------------------------------------ utilities
@@ -588,4 +588,49 @@ test("parseStatOut reads the one-line stat output and rejects anything else", ()
   assert.equal(parseStatOut("File: \"/etc/hosts\"\n  ID: 8fc3862c4d3e73e4\n"), null);
   assert.equal(parseStatOut("1766054342"), null);
   assert.equal(parseStatOut("abc def"), null);
+});
+
+// ------------------------------------------------------------------ layout visibility
+
+const panelLayout = (active, extra = {}) => ({
+  type: "row",
+  children: [
+    {
+      id: "panel", type: "column", ...extra,
+      children: [
+        {
+          id: "panel-body", type: "stack", active,
+          children: [
+            { id: "files", type: "block", content: { mod: "files-editor" } },
+            { id: "commands", type: "block", content: { mod: "agent-cmdlog", props: { panel: true } } },
+          ],
+        },
+      ],
+    },
+  ],
+});
+
+test("isModVisibleInLayout: stack active match is visible, mismatch is not", () => {
+  assert.equal(isModVisibleInLayout(panelLayout("commands"), "agent-cmdlog"), true);
+  assert.equal(isModVisibleInLayout(panelLayout("files"), "agent-cmdlog"), false);
+});
+
+test("isModVisibleInLayout: hidden ancestor or hidden block is not visible", () => {
+  assert.equal(isModVisibleInLayout(panelLayout("commands", { hidden: true }), "agent-cmdlog"), false);
+  const hiddenBlock = panelLayout("commands");
+  hiddenBlock.children[0].children[0].children[1].hidden = true;
+  assert.equal(isModVisibleInLayout(hiddenBlock, "agent-cmdlog"), false);
+});
+
+test("isModVisibleInLayout: plain block, missing mod and missing active fail open", () => {
+  assert.equal(isModVisibleInLayout(
+    { type: "column", children: [{ id: "x", type: "block", content: { mod: "agent-cmdlog" } }] },
+    "agent-cmdlog"), true);
+  assert.equal(isModVisibleInLayout(
+    { type: "column", children: [{ id: "x", type: "block", content: { mod: "agent-cmdlog" }, hidden: true }] },
+    "agent-cmdlog"), false);
+  assert.equal(isModVisibleInLayout(panelLayout("commands"), "other-mod"), true);
+  const noActive = panelLayout("commands");
+  delete noActive.children[0].children[0].active;
+  assert.equal(isModVisibleInLayout(noActive, "agent-cmdlog"), true);
 });

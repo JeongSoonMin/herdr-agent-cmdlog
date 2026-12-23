@@ -649,3 +649,34 @@ export function parseStatOut(stdout) {
   const size = Number(p[1]);
   return Number.isFinite(mtime) && Number.isFinite(size) ? { mtime, size } : null;
 }
+
+/**
+ * Is a layout block for `mod` currently shown? A block inside a `stack`
+ * (e.g. the Files/Changes/Commands panel stack) is shown only when the stack's
+ * `active` names it; a plain block is shown unless it or any ancestor is
+ * `hidden`. Returns true when the mod is not found at all — overlay copies
+ * and layout-less mounts must keep polling (fail open).
+ */
+export function isModVisibleInLayout(root, mod) {
+  let found = null;
+  const walk = (node, ancestorHidden) => {
+    if (!node || typeof node !== "object" || found !== null) return;
+    const hidden = Boolean(ancestorHidden || node.hidden);
+    if (node.type === "stack" && Array.isArray(node.children)) {
+      const child = node.children.find(
+        (c) => c?.type === "block" && c.content?.mod === mod,
+      );
+      if (child) {
+        found = !hidden && !child.hidden && (typeof node.active !== "string" || node.active === child.id);
+        return;
+      }
+    }
+    if (node.type === "block" && node.content?.mod === mod) {
+      found = !hidden;
+      return;
+    }
+    for (const child of node.children ?? []) walk(child, hidden);
+  };
+  walk(root, false);
+  return found ?? true;
+}

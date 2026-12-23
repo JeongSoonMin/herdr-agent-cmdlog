@@ -16,11 +16,14 @@ const TRANSCRIPT_FILES = 12;
 const TRANSCRIPT_DAYS = 14;
 const OUTPUT_CHARS = 1600;
 const DISPLAY_LIMIT = 300;
-// Transcript scans (a find/stat subprocess per source) run every 5th poll tick —
-// 15 s — while the SQLite sources keep the full 3 s cadence. New Claude/agy rows
-// appear within one scan interval; per-file content caching still skips unchanged
-// files. The first refresh always scans.
+// Transcript scans (a find/stat subprocess per source) and the SQLite reads
+// (one `sqlite3` subprocess per database) run every 5th poll tick — 15 s —
+// instead of every 3 s tick. New rows appear within one scan interval;
+// per-file content caching still skips unchanged transcripts. The first
+// refresh always scans. Polling also pauses while the panel is not the
+// selected panel-stack child (see panelVisible).
 const TRANSCRIPT_SCAN_EVERY = 5;
+const SQLITE_SCAN_EVERY = 5;
 
 // ------------------------------------------------------------------ loaders
 
@@ -293,12 +296,15 @@ async function loadAntigravity(cache, doScan = true) {
   return { items: L.mergeCommands([items], 250), absent: false };
 }
 
-async function loadAll(claudeCache, agyCache, doScan = true) {
+async function loadAll(claudeCache, agyCache, doScan = true, cachedSqlite = {}) {
   const now = Date.now();
   const keys = ["opencode", "hermes", "claude", "antigravity"];
+  // Skipped ticks reuse the previous SQLite results (`cachedSqlite`, keyed by
+  // source) instead of spawning `sqlite3` again; only a fresh scan tick runs
+  // the loaders. A cached value is a previous `{ items, absent }` result.
   const results = await Promise.allSettled([
-    loadOpenCode(),
-    loadHermes(now),
+    cachedSqlite.opencode ? Promise.resolve(cachedSqlite.opencode) : loadOpenCode(),
+    cachedSqlite.hermes ? Promise.resolve(cachedSqlite.hermes) : loadHermes(now),
     loadClaude(claudeCache, doScan),
     loadAntigravity(agyCache, doScan),
   ]);
@@ -315,7 +321,13 @@ async function loadAll(claudeCache, agyCache, doScan = true) {
       errors.push(`${L.SOURCE_LABELS[key]}: ${firstLine(res.reason?.message ?? res.reason)}`);
     }
   });
-  return { items: L.mergeCommands([items], DISPLAY_LIMIT), stats, errors, now };
+  // Fresh SQLite results, for the caller to cache when this was a scan tick;
+  // null for a source that failed this tick (retry on the next scan tick).
+  const sqliteResults = {
+    opencode: results[0].status === "fulfilled" ? results[0].value : null,
+    hermes: results[1].status === "fulfilled" ? results[1].value : null,
+  };
+  return { items: L.mergeCommands([items], DISPLAY_LIMIT), stats, errors, now, sqliteResults };
 }
 
 // ------------------------------------------------------------------ styling
@@ -377,6 +389,8 @@ export default class CmdLog extends View {
     this.copied = null;
     this.claudeCache = new Map();
     this.agyCache = { files: new Map(), meta: null, metaKey: null };
+    this.sqliteCache = { opencode: null, hermes: null };
+    this.wasHidden = false;
     this.scroll = ScrollHandle.new();
     this.pendingFocusScroll = Boolean(this.expandedId);
     this.search = InputState.new({ placeholder: "Search commands, projects, sessions…" });
@@ -394,8 +408,25 @@ export default class CmdLog extends View {
     this.refresh(cx);
     cx.timer.every(POLL_MS, (cx) => {
       if (window()?.visible === false) return;
+      // A panel-stack child that is not selected is mounted but unseen: skip
+      // the sqlite3/transcript work entirely until it is shown again.
+      if (!this.isWindow && !this.panelVisible()) {
+        this.wasHidden = true;
+        return;
+      }
       this.refresh(cx);
     });
+  }
+
+  /** Whether this mod's own layout block is currently shown (see
+   *  `isModVisibleInLayout`): stack `active` match and no `hidden` ancestor.
+   *  Fails open when the layout cannot be read. */
+  panelVisible() {
+    try {
+      return L.isModVisibleInLayout(layout(), "agent-cmdlog");
+    } catch {
+      return true;
+    }
   }
 
   async close() {
@@ -408,13 +439,27 @@ export default class CmdLog extends View {
   refresh(cx) {
     if (this.loading) return;
     this.loading = true;
-    // Transcript scans run every TRANSCRIPT_SCAN_EVERY-th tick (1 = first poll).
+    if (this.wasHidden) {
+      // First poll after the panel came back: rescan everything immediately
+      // instead of waiting out the remaining cadence.
+      this.wasHidden = false;
+      this.scanTick = 0;
+      this.sqliteTick = 0;
+    }
+    // Transcript scans and SQLite reads run every TRANSCRIPT_SCAN_EVERY-th /
+    // SQLITE_SCAN_EVERY-th tick (1 = first poll); skipped ticks reuse caches.
     this.scanTick = (this.scanTick ?? 0) + 1;
+    this.sqliteTick = (this.sqliteTick ?? 0) + 1;
     const doScan = this.scanTick % TRANSCRIPT_SCAN_EVERY === 1;
+    const doSqlite = this.sqliteTick % SQLITE_SCAN_EVERY === 1;
     cx.spawn(async (acx) => {
       let result;
       try {
-        result = await loadAll(this.claudeCache, this.agyCache, doScan);
+        result = await loadAll(this.claudeCache, this.agyCache, doScan, doSqlite ? {} : this.sqliteCache);
+        if (doSqlite) {
+          if (result.sqliteResults?.opencode) this.sqliteCache.opencode = result.sqliteResults.opencode;
+          if (result.sqliteResults?.hermes) this.sqliteCache.hermes = result.sqliteResults.hermes;
+        }
       } catch (e) {
         result = { items: this.items, stats: this.stats, errors: [`agent-cmdlog: ${firstLine(e?.message ?? e)}`], now: Date.now() };
       }
