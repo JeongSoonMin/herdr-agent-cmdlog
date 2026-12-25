@@ -28,7 +28,8 @@ Ask your agent inside Herdr:
    `props: { "panel": true }` renders the full history UI (search, terminal and source tabs, list, expandable rows) inside the panel, without the overlay window's chrome: no `×`/Esc close (the tab bar button toggles the panel), no floating background, no focus capture. *Show terminal* hides the panel first, then focuses the pane. Terminal-scope tabs, search and scrolling behave exactly as in the window. A block mounted without `panel` renders the same chrome-free UI; the prop only adds the `layout.hide` step to *Show terminal*.
 
    Without a layout block, the command palette entry (*Open agent command history*) still opens the same UI as a 760×640 window.
-3. Verify: `herdr-app check ~/.config/herdr-app/mods/agent-cmdlog`
+3. Merge the repo's `keys.json` into `~/.config/herdr-app/keys.json` so `Cmd+Shift+C` (`Ctrl+Shift+C` on Windows) toggles the window open and closed without a tab-bar button. The palette entry covers keyboard access without it.
+4. Verify: `herdr-app check ~/.config/herdr-app/mods/agent-cmdlog`
 
 ## Features
 

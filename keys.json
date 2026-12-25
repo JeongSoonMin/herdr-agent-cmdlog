@@ -1,0 +1,5 @@
+{
+  "global": {
+    "cmd-shift-c": "mod.open:agent-cmdlog"
+  }
+}
