@@ -4,7 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   stripAnsi, normalizeTs, cleanOutput, clipTail, shortHash,
-  parseOpenCodeRows, parseHermesRows, parseClaudeTranscript, parseAgyTranscript, fileUriToPath,
+  parseOpenCodeRows, parseHermesRows, parseClaudeTranscript, parseCodexTranscript, parseAgyTranscript, fileUriToPath,
   ageOutRunning, mergeCommands, filterCommands, summarize,
   matchTerminalForItem, terminalMatcher, matchesTerminal, appMatchesSource,
   formatAgo, formatDateTime, formatWhen, formatDuration, clipDetail, oneLine, baseName, parseStatOut, isModVisibleInLayout,
@@ -207,6 +207,46 @@ test("parseClaudeTranscript ignores malformed lines and non-Bash tools", () => {
   const text = "garbage\n" + claudeLine({ type: "assistant", message: { content: [{ type: "tool_use", id: "x", name: "Write", input: { command: "nope" } }] } });
   assert.deepEqual(parseClaudeTranscript(text, {}), []);
   assert.deepEqual(parseClaudeTranscript(null, {}), []);
+});
+
+// ------------------------------------------------------------- Codex
+
+function codexLine(ts, type, payload) { return JSON.stringify({ timestamp: ts, type, payload }) + "\n"; }
+
+test("parseCodexTranscript pairs shell_command calls with outputs", () => {
+  const t0 = "2026-12-18T10:00:00.000Z";
+  const t1 = "2026-12-18T10:00:03.000Z";
+  const text = [
+    codexLine(t0, "session_meta", { id: "codex-sess", cwd: "/repo" }),
+    codexLine(t0, "response_item", { type: "function_call", name: "shell_command", call_id: "call_1", arguments: JSON.stringify({ command: "git status" }) }),
+    codexLine(t1, "response_item", { type: "function_call_output", call_id: "call_1", output: "Exit code: 0\nWall time: 0.1 seconds\nOutput:\nOn branch main" }),
+    codexLine(t1, "response_item", { type: "function_call", name: "shell_command", call_id: "call_2", arguments: JSON.stringify({ command: ["pnpm", "test"] }) }),
+  ].join("");
+  const items = parseCodexTranscript(text, { now: Date.parse("2026-12-18T10:10:00Z") });
+  assert.equal(items.length, 2);
+  assert.equal(items[0].source, "codex");
+  assert.equal(items[0].sid, "codex-sess");
+  assert.equal(items[0].dir, "/repo");
+  assert.equal(items[0].status, "ok");
+  assert.equal(items[0].exit, 0);
+  assert.equal(items[0].durationMs, 3000);
+  assert.equal(items[1].command, "pnpm test");
+  assert.equal(items[1].status, "running");
+});
+
+test("parseCodexTranscript shows non-shell tools and failed exits", () => {
+  const text = [
+    codexLine("2026-12-18T10:00:00.000Z", "response_item", { type: "function_call", name: "apply_patch", call_id: "p1", arguments: JSON.stringify({ input: "*** Begin Patch\n*** Update File: a.js\n" }) }),
+    codexLine("2026-12-18T10:00:01.000Z", "response_item", { type: "function_call_output", call_id: "p1", output: "Exit code: 0\nOutput:\nSuccess. Updated the following files:\nM a.js" }),
+    codexLine("2026-12-18T10:00:02.000Z", "response_item", { type: "function_call", name: "shell_command", call_id: "c9", arguments: JSON.stringify({ command: "make" }) }),
+    codexLine("2026-12-18T10:00:03.000Z", "response_item", { type: "function_call_output", call_id: "c9", output: "Exit code: 2\nOutput:\nboom" }),
+  ].join("");
+  const items = parseCodexTranscript(text, { now: Date.parse("2026-12-18T10:10:00Z") });
+  assert.equal(items.length, 2);
+  assert.equal(items[0].command, "apply_patch *** Begin Patch");
+  assert.equal(items[0].status, "ok");
+  assert.equal(items[1].status, "error");
+  assert.equal(items[1].exit, 2);
 });
 
 // ------------------------------------------------------------- Antigravity

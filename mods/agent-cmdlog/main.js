@@ -1,8 +1,8 @@
 // Agent Commands (agent-cmdlog): shell command history for coding agents.
 // Mount it as a layout panel beside the panes (props.panel) or as the palette
 // window overlay (props.overlay); the panel form drops the window chrome.
-// Sources: OpenCode (opencode.db), Claude Code (projects/*.jsonl), Hermes
-// (state.db) and Antigravity transcripts. Read-only: nothing is modified.
+// Sources: OpenCode (opencode.db), Claude Code (projects/*.jsonl), Codex
+// (sessions/**/*.jsonl), Hermes (state.db) and Antigravity transcripts. Read-only: nothing is modified.
 import * as fs from "fs/promises";
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, ScrollHandle } from "gpui-base";
@@ -236,6 +236,32 @@ async function loadClaude(cache, doScan = true) {
   return { items: L.mergeCommands([items], 200), absent: files.length === 0 };
 }
 
+async function loadCodex(cache, doScan = true) {
+  const dir = `${home()}/.codex/sessions`;
+  const files = doScan || !cache.lastFiles
+    ? await scanTranscripts(dir, "*.jsonl", TRANSCRIPT_DAYS, TRANSCRIPT_FILES)
+    : cache.lastFiles;
+  cache.lastFiles = files;
+  const items = [];
+  const seen = new Set();
+  for (const { key, path } of files) {
+    let entry = cache.get(path);
+    if (!entry || entry.key !== key) {
+      try {
+        const text = await fs.readFile(path, "utf8");
+        entry = { key, items: L.parseCodexTranscript(text) };
+      } catch {
+        continue;
+      }
+      cache.set(path, entry);
+    }
+    seen.add(path);
+    items.push(...L.ageOutRunning(entry.items));
+  }
+  for (const p of Array.from(cache.keys())) if (!seen.has(p)) cache.delete(p);
+  return { items: L.mergeCommands([items], 200), absent: files.length === 0 };
+}
+
 /** Titles and workspace folders from agy's conversation_metadata.json, cached by file stat. */
 async function agyMetadata(base, key, cache) {
   if (!key) return cache.meta ?? new Map();
@@ -296,9 +322,9 @@ async function loadAntigravity(cache, doScan = true) {
   return { items: L.mergeCommands([items], 250), absent: false };
 }
 
-async function loadAll(claudeCache, agyCache, doScan = true, cachedSqlite = {}) {
+async function loadAll(claudeCache, codexCache, agyCache, doScan = true, cachedSqlite = {}) {
   const now = Date.now();
-  const keys = ["opencode", "hermes", "claude", "antigravity"];
+  const keys = ["opencode", "hermes", "claude", "codex", "antigravity"];
   // Skipped ticks reuse the previous SQLite results (`cachedSqlite`, keyed by
   // source) instead of spawning `sqlite3` again; only a fresh scan tick runs
   // the loaders. A cached value is a previous `{ items, absent }` result.
@@ -306,6 +332,7 @@ async function loadAll(claudeCache, agyCache, doScan = true, cachedSqlite = {}) 
     cachedSqlite.opencode ? Promise.resolve(cachedSqlite.opencode) : loadOpenCode(),
     cachedSqlite.hermes ? Promise.resolve(cachedSqlite.hermes) : loadHermes(now),
     loadClaude(claudeCache, doScan),
+    loadCodex(codexCache, doScan),
     loadAntigravity(agyCache, doScan),
   ]);
   const items = [];
@@ -335,6 +362,7 @@ async function loadAll(claudeCache, agyCache, doScan = true, cachedSqlite = {}) 
 function sourceColor(t, source) {
   if (source === "opencode") return t.ansi6 ?? t.accent ?? t.foreground;
   if (source === "claude") return t.ansi3 ?? t.accent ?? t.foreground;
+  if (source === "codex") return t.ansi2 ?? t.accent ?? t.foreground;
   if (source === "hermes") return t.ansi5 ?? t.accent ?? t.foreground;
   if (source === "antigravity") return t.ansi4 ?? t.accent ?? t.foreground;
   return t.accent ?? t.foreground;
@@ -388,6 +416,7 @@ export default class CmdLog extends View {
     this.expandedId = typeof this.p.focus === "string" ? this.p.focus : null;
     this.copied = null;
     this.claudeCache = new Map();
+    this.codexCache = new Map();
     this.agyCache = { files: new Map(), meta: null, metaKey: null };
     this.sqliteCache = { opencode: null, hermes: null };
     this.wasHidden = false;
@@ -455,7 +484,7 @@ export default class CmdLog extends View {
     cx.spawn(async (acx) => {
       let result;
       try {
-        result = await loadAll(this.claudeCache, this.agyCache, doScan, doSqlite ? {} : this.sqliteCache);
+        result = await loadAll(this.claudeCache, this.codexCache, this.agyCache, doScan, doSqlite ? {} : this.sqliteCache);
         if (doSqlite) {
           if (result.sqliteResults?.opencode) this.sqliteCache.opencode = result.sqliteResults.opencode;
           if (result.sqliteResults?.hermes) this.sqliteCache.hermes = result.sqliteResults.hermes;

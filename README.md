@@ -1,6 +1,6 @@
 # herdr-agent-cmdlog
 
-**Agent Commands** for [Herdr](https://herdr.dev): a live history of the shell commands your coding agents ran — OpenCode, Claude Code, Hermes and Antigravity (`agy`) — in a side panel beside the panes or in one searchable window, without touching their databases or transcripts.
+**Agent Commands** for [Herdr](https://herdr.dev): a live history of the tool calls your coding agents ran — OpenCode, Claude Code, Codex, Hermes and Antigravity (`agy`) — in a side panel beside the panes or in one searchable window, without touching their databases or transcripts.
 
 ![Agent Commands intro card](preview.png)
 
@@ -45,6 +45,7 @@ Ask your agent inside Herdr:
 |---|---|---|---|
 | OpenCode | `~/.local/share/opencode/opencode.db` (`session_part` + `session_v2`) | `shell`, `bash` | 150 most recent calls; exit code, duration and output tail come from the tool state JSON. |
 | Claude Code | `~/.claude/projects/*/*.jsonl` | `Bash` | Files modified in the last 14 days, 12 most recently modified; `tool_use` blocks paired with `tool_result` by id. Title from `custom-title` / `agent-name` lines. |
+| Codex | `~/.codex/sessions/**/*.jsonl` (rollouts) | all function calls | Files modified in the last 14 days, 12 most recently modified; `function_call` paired with `function_call_output` by `call_id`. `shell_command`/`exec_command` show their command; other tools (`apply_patch`, `view_image`, …) show as `name <summary>`. Exit code from the output's `Exit code: N` header. |
 | Hermes | `~/.hermes/state.db` (`messages` + `sessions`) | `terminal` | 80 most recent assistant messages containing terminal calls; results joined by `tool_call_id`. Hermes stores no per-call start time, so duration is result time minus assistant message time. |
 | Antigravity (`agy`) | `~/.gemini/antigravity-cli/brain/<conversation>/.system_generated/logs/transcript_full.jsonl` + `cache/conversation_metadata.json` | `run_command` | 12 most recently modified transcripts from the last 14 days. The `GENERIC` steps after each `PLANNER_RESPONSE` tool batch carry exit code, duration and `Command output:`; session title and workspace folder come from `conversation_metadata.json`. |
 
@@ -56,7 +57,7 @@ OpenCode and Hermes need the `sqlite3` command-line tool on `PATH` (it ships wit
 
 - **Read-only, local only.** Works for agent sessions stored on this computer under the current user's home folder. Remote-machine sessions are not fetched until Herdr mirrors their files locally.
 - **Claude Code coverage varies by version.** Current Claude Code keeps `Bash` calls in its JSONL transcripts; this was verified with unit-test fixtures because this machine's transcripts predate shell tool calls. Other Claude tools (`Read`, `Edit`, `Write`, …) are ignored.
-- **Only shell tools.** Hermes `execute_code`, Antigravity's file tools (`read_file`, `write_file`, …), Claude background tasks and OpenCode non-shell tools are not listed. Hidden reasoning, prompts and messages are never read into the UI.
+- **Mostly shell tools.** Codex lists every function call (shell commands verbatim, other tools as `name <summary>`). The other sources are shell-only: Hermes `execute_code`, Antigravity's file tools (`read_file`, `write_file`, …), Claude background tasks and OpenCode non-shell tools are not listed. Hidden reasoning, prompts and messages are never read into the UI.
 - **`running` is a heuristic for Hermes, Claude and Antigravity.** A tool call with no result yet shows as `running` for 15 minutes after it was issued, then flips to `unknown` — the transcript formats do not record completion of dangling calls. Antigravity background tasks that are launched with "Tool is running as a background task" stay `running` while fresh and then become `unknown` even if the task finishes later in the conversation.
 - **History depth is capped.** Per refresh the window loads the newest 150 OpenCode calls, 80 Hermes assistant messages, and up to 12 Claude files (≤ 200 calls) + up to 12 Antigravity transcripts (≤ 250 calls) from the last 14 days, merges them and keeps the newest **300 commands**. The panel and the window list every row of that 300 (filtered). Older commands are still in the databases/transcripts if you need them.
 - **Output is a tail.** Up to 1,600 characters of stripped output are kept per call (ANSI escapes removed); the expanded detail shows the last 7 lines / 600 characters so the action buttons stay on screen, and **Copy output** copies the whole captured tail. The command box caps display at 1,000 characters; **Copy command** copies all of it. Use the terminal itself for full logs.

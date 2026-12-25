@@ -2,8 +2,8 @@
 // transcripts/SQLite rows, filtering, terminal matching and display formatting.
 // No herdr/fs imports here, so everything is unit-testable under plain Node.
 
-export const SOURCE_LABELS = { opencode: "OpenCode", claude: "Claude Code", hermes: "Hermes", antigravity: "Antigravity" };
-export const SOURCE_ORDER = ["opencode", "claude", "hermes", "antigravity"];
+export const SOURCE_LABELS = { opencode: "OpenCode", claude: "Claude Code", codex: "Codex", hermes: "Hermes", antigravity: "Antigravity" };
+export const SOURCE_ORDER = ["opencode", "claude", "codex", "hermes", "antigravity"];
 
 // ------------------------------------------------------------------ text utils
 
@@ -233,6 +233,96 @@ export function parseClaudeTranscript(text, meta = {}) {
       dir: dir || null,
       status,
       exit,
+      durationMs: res && res.ts && c.ts && res.ts >= c.ts ? res.ts - c.ts : null,
+      output: res ? cleanOutput(res.output) : null,
+    });
+  });
+  return out;
+}
+
+// --------------------------------------------------------------- Codex (codex)
+
+function codexArgsText(name, args) {
+  if (!args || typeof args !== "object") return "";
+  if (name === "shell_command" || name === "exec_command") {
+    const cmd = typeof args.command === "string" ? args.command
+      : typeof args.cmd === "string" ? args.cmd
+      : Array.isArray(args.command) ? args.command.filter((x) => typeof x === "string").join(" ")
+      : "";
+    return cmd.trim();
+  }
+  if (typeof args.input === "string") {
+    const first = args.input.split("\n").find((l) => l.trim());
+    return first ? oneLine(first.trim()) : "";
+  }
+  if (typeof args.path === "string") return args.path;
+  if (typeof args.file_path === "string") return args.file_path;
+  try { return oneLine(JSON.stringify(args), 120); } catch { return ""; }
+}
+
+/**
+ * Codex rollout JSONL (`~/.codex/sessions/.../rollout-*.jsonl`) -> tool calls.
+ * `response_item` function_call entries are paired with their
+ * `function_call_output` by call_id. `shell_command`/`exec_command` become
+ * commands verbatim; every other function call (apply_patch, view_image, …)
+ * is shown as `name <summary>` so non-shell tools are visible too. Exit codes
+ * come from the "Exit code: N" header of the output when present.
+ */
+export function parseCodexTranscript(text, meta = {}) {
+  const now = meta.now ?? Date.now();
+  const calls = [];
+  const results = new Map();
+  let sid = meta.sid || null;
+  let dir = meta.dir || null;
+  let lastTs = 0;
+  for (const line of String(text ?? "").split("\n")) {
+    if (!line.trim()) continue;
+    let o;
+    try { o = JSON.parse(line); } catch { continue; }
+    if (!o || typeof o !== "object") continue;
+    const ts = normalizeTs(o.timestamp);
+    if (ts > lastTs) lastTs = ts;
+    const payload = o.payload && typeof o.payload === "object" ? o.payload : null;
+    if (o.type === "session_meta" && payload) {
+      if (typeof payload.id === "string" && payload.id) sid = payload.id;
+      if (typeof payload.cwd === "string" && payload.cwd) dir = payload.cwd;
+      continue;
+    }
+    if (o.type !== "response_item" || !payload) continue;
+    if (payload.type === "function_call") {
+      const name = typeof payload.name === "string" ? payload.name : "";
+      if (!name) continue;
+      let args = null;
+      if (typeof payload.arguments === "string") { try { args = JSON.parse(payload.arguments); } catch { args = null; } }
+      else if (payload.arguments && typeof payload.arguments === "object") args = payload.arguments;
+      const command = name === "shell_command" || name === "exec_command"
+        ? codexArgsText(name, args)
+        : `${name}${codexArgsText(name, args) ? ` ${codexArgsText(name, args)}` : ""}`;
+      if (!command.trim()) continue;
+      calls.push({ callId: payload.call_id ?? payload.id ?? null, name, command, ts });
+    } else if (payload.type === "function_call_output") {
+      const id = payload.call_id ?? payload.id ?? null;
+      if (id == null) continue;
+      const output = typeof payload.output === "string" ? payload.output : "";
+      results.set(String(id), { output, ts });
+    }
+  }
+  const out = [];
+  calls.forEach((c, i) => {
+    const res = c.callId ? results.get(String(c.callId)) : null;
+    let status, exit = null;
+    if (res) {
+      const m = /^Exit code:\s*(-?\d+)/m.exec(res.output);
+      if (m) exit = Number(m[1]);
+      status = exit != null ? (exit === 0 ? "ok" : "error") : "ok";
+    } else {
+      status = pendingAgeStatus(c.ts, now);
+    }
+    const uid = c.callId || `${sid ?? "codex"}:${c.ts}:${i}`;
+    out.push({
+      id: `codex:${uid}`, uid, source: "codex", sid, ts: c.ts || lastTs || 0,
+      command: c.command, title: null, desc: null, dir: dir || null,
+      status, exit,
       durationMs: res && res.ts && c.ts && res.ts >= c.ts ? res.ts - c.ts : null,
       output: res ? cleanOutput(res.output) : null,
     });
