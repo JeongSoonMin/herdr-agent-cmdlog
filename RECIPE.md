@@ -1,4 +1,4 @@
-# Agent Commands (agent-cmdlog)
+# Agent Commands
 
 A live history of the shell commands your coding agents ran. OpenCode, Claude Code, Hermes and Antigravity (`agy`) all keep their own transcripts in different formats; this mod reads them read-only, normalises every shell tool call into one row (command, exit code, duration, output tail, folder, session title), and shows the merged timeline in a side panel beside the panes or in a searchable window. Clicking a row expands the full command and captured output, and a command whose agent terminal is still open in Herdr can jump straight back to that pane.
 
