@@ -108,7 +108,8 @@ done | sort -rn | head -"$4"`, "agent-cmdlog-scan", root, pattern, String(days),
     try {
       const r = await exec(
         "powershell",
-        ["-NoProfile", "-Command", `$ErrorActionPreference='SilentlyContinue'
+        ["-NoProfile", "-Command", `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$ErrorActionPreference='SilentlyContinue'
 $cut=(Get-Date).AddDays(-${days})
 Get-ChildItem -LiteralPath '${root.replace(/'/g, "''")}' -Recurse -Depth 4 -File |
   Where-Object { $_.Name -like '${pattern.replace(/'/g, "''")}' -and $_.LastWriteTime -ge $cut } |
