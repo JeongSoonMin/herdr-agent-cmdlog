@@ -166,18 +166,60 @@ async function statInfo(path) {
   }
 }
 
+// Python fallback for machines without the sqlite3 CLI (Windows ships none):
+// the stdlib sqlite3 module reads the same databases read-only and prints the
+// same JSON array shape. db/sql travel as argv, never through a shell, so
+// Windows paths and $-heavy SQL need no quoting gymnastics.
+const SQLITE_PYTHON_SCRIPT = `
+import sqlite3, json, sys
+db, sql = sys.argv[1], sys.argv[2]
+c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.5)
+c.row_factory = sqlite3.Row
+c.execute("PRAGMA busy_timeout=1500")
+print(json.dumps([dict(r) for r in c.execute(sql)]))
+`.trim();
+
+async function sqliteJsonViaPython(db, sql) {
+  let lastMissing = null;
+  for (const [bin, prefix] of [["py", ["-c"]], ["python", ["-c"]], ["python3", ["-c"]]]) {
+    let r;
+    try {
+      r = await exec(bin, [...prefix, SQLITE_PYTHON_SCRIPT, db, sql], { timeout: 15000 });
+    } catch (e) {
+      lastMissing = e;
+      continue;
+    }
+    if (r.code !== 0) {
+      const msg = firstLine(r.stderr) || firstLine(r.stdout) || `${bin} exited ${r.code}`;
+      // Store stub / no interpreter: try the next candidate. Anything else is
+      // a real query failure — surface it instead of masking it as "missing".
+      if (/not found|was not found|is not recognized|not installed|ENOENT/i.test(msg)) { lastMissing = new Error(msg); continue; }
+      throw new Error(msg);
+    }
+    const text = (r.stdout ?? "").trim();
+    if (!text) return [];
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error("Python sqlite3 returned unreadable JSON");
+    }
+  }
+  throw new Error("sqlite3 CLI is not available");
+}
+
 async function sqliteJson(db, sql) {
   let r;
   try {
     r = await exec("sqlite3", ["-readonly", "-json", "-cmd", ".timeout 1500", db, sql], { timeout: 15000 });
   } catch (e) {
     const msg = String(e?.message ?? e ?? "sqlite3 failed");
-    if (/sqlite3|ENOENT|not found|no such file/i.test(msg)) throw new Error("sqlite3 CLI is not available");
+    if (/sqlite3|ENOENT|not found|no such file/i.test(msg)) return sqliteJsonViaPython(db, sql);
     throw new Error(firstLine(msg));
   }
   if (r.code !== 0) {
     const msg = firstLine(r.stderr) || firstLine(r.stdout) || `sqlite3 exited ${r.code}`;
     if (/unable to open database file/i.test(msg)) return null; // store absent on this machine
+    if (/not recognized|not found|ENOENT|command not found/i.test(msg)) return sqliteJsonViaPython(db, sql);
     throw new Error(msg.replace(/^Error:\s*/i, ""));
   }
   const text = (r.stdout ?? "").trim();
