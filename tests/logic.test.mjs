@@ -8,6 +8,7 @@ import {
   ageOutRunning, mergeCommands, filterCommands, summarize,
   matchTerminalForItem, terminalMatcher, matchesTerminal, appMatchesSource,
   formatAgo, formatDateTime, formatWhen, formatDuration, clipDetail, oneLine, baseName, parseStatOut, isModVisibleInLayout,
+  findModBlockPath, planPanelToggle,
 } from "../mods/agent-cmdlog/logic.js";
 
 // ------------------------------------------------------------------ utilities
@@ -673,4 +674,44 @@ test("isModVisibleInLayout: plain block, missing mod and missing active fail ope
   const noActive = panelLayout("commands");
   delete noActive.children[0].children[0].active;
   assert.equal(isModVisibleInLayout(noActive, "agent-cmdlog"), true);
+});
+
+test("findModBlockPath returns root-to-block path, null when absent", () => {
+  const path = findModBlockPath(panelLayout("commands"), "agent-cmdlog");
+  assert.deepEqual(path.map((n) => n.id), [undefined, "panel", "panel-body", "commands"]);
+  assert.equal(findModBlockPath(panelLayout("commands"), "nope"), null);
+  assert.equal(findModBlockPath(null, "agent-cmdlog"), null);
+});
+
+test("planPanelToggle: shown stack child hides its container", () => {
+  assert.deepEqual(planPanelToggle(findModBlockPath(panelLayout("commands"), "agent-cmdlog")), [
+    { command: "layout.hide", args: { id: "panel" } },
+  ]);
+});
+
+test("planPanelToggle: unselected or hidden stack child selects and shows", () => {
+  assert.deepEqual(planPanelToggle(findModBlockPath(panelLayout("files"), "agent-cmdlog")), [
+    { command: "layout.select", args: { stack: "panel-body", child: "commands" } },
+    { command: "layout.show", args: { id: "panel" } },
+  ]);
+  const hidden = panelLayout("commands", { hidden: true });
+  assert.deepEqual(planPanelToggle(findModBlockPath(hidden, "agent-cmdlog")), [
+    { command: "layout.select", args: { stack: "panel-body", child: "commands" } },
+    { command: "layout.show", args: { id: "panel" } },
+  ]);
+});
+
+test("planPanelToggle: plain block hides/shows directly; missing or id-less is null", () => {
+  const shown = { type: "column", children: [{ id: "x", type: "block", content: { mod: "agent-cmdlog" } }] };
+  assert.deepEqual(planPanelToggle(findModBlockPath(shown, "agent-cmdlog")), [
+    { command: "layout.hide", args: { id: "x" } },
+  ]);
+  const hidden = { type: "column", children: [{ id: "x", type: "block", content: { mod: "agent-cmdlog" }, hidden: true }] };
+  assert.deepEqual(planPanelToggle(findModBlockPath(hidden, "agent-cmdlog")), [
+    { command: "layout.show", args: { id: "x" } },
+  ]);
+  assert.equal(planPanelToggle(null), null);
+  assert.equal(planPanelToggle([]), null);
+  const noId = { type: "column", children: [{ type: "block", content: { mod: "agent-cmdlog" } }] };
+  assert.equal(planPanelToggle(findModBlockPath(noId, "agent-cmdlog")), null);
 });

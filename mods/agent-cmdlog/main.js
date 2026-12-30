@@ -1,6 +1,8 @@
 // Agent Commands (agent-cmdlog): shell command history for coding agents.
 // Mount it as a layout panel beside the panes (props.panel) or as the palette
 // window overlay (props.overlay); the panel form drops the window chrome.
+// A third form, props.button, renders only a "Commands" toggle pill — for
+// layouts whose tab bar has no panel button of its own (see RECIPE.md).
 // Sources: OpenCode (opencode.db), Claude Code (projects/*.jsonl), Codex
 // (sessions/**/*.jsonl), Hermes (state.db) and Antigravity transcripts. Read-only: nothing is modified.
 import * as fs from "fs/promises";
@@ -447,6 +449,7 @@ export default class CmdLog extends View {
   init(_props, cx) {
     this.p = props() ?? {};
     this.isWindow = Boolean(this.p.overlay);
+    this.isButton = Boolean(this.p.button);
     this.items = [];
     this.stats = {};
     this.errors = [];
@@ -472,6 +475,8 @@ export default class CmdLog extends View {
     });
     this.handle = cx.focus_handle();
     if (checking()) return;
+    // The button form is a single pill: no polling, no search state.
+    if (this.isButton) return;
     if (this.isWindow) {
       cx.timer.after(120, () => {
         try { this.search?.focus(); } catch { /* window already closed */ }
@@ -624,6 +629,42 @@ export default class CmdLog extends View {
       try { run("layout.hide", { id: blockId ?? "panel" }); } catch { /* panel already hidden */ }
     }
     try { run("pane.focus", { terminal: address }); } catch { /* terminal vanished */ }
+  }
+
+  /**
+   * Toggle this mod's panel mount from the `button` form: find the panel
+   * block (any id, any container) in the live layout tree and run the
+   * layout commands `planPanelToggle` derives for it — select+show its
+   * stack container when hidden, hide the container when shown. With no
+   * panel block mounted at all, fall back to the overlay window.
+   */
+  togglePanel() {
+    let plan = null;
+    try {
+      plan = L.planPanelToggle(L.findModBlockPath(layout(), "agent-cmdlog"));
+    } catch { /* layout unavailable */ }
+    if (plan) {
+      for (const step of plan) {
+        try { run(step.command, step.args); } catch { /* already in that state */ }
+      }
+      return;
+    }
+    try { run("mod.open", { name: "agent-cmdlog" }); } catch { /* overlay unavailable */ }
+  }
+
+  /** Whether the panel block is currently shown (button form's active state). */
+  panelShown() {
+    try {
+      const tree = layout();
+      return Boolean(L.findModBlockPath(tree, "agent-cmdlog")) && L.isModVisibleInLayout(tree, "agent-cmdlog");
+    } catch {
+      return false;
+    }
+  }
+
+  renderButton(t) {
+    return h_flex().id("agent-cmdlog-button-strip").size_full().min_w(0).items_center().px(8)
+      .child(this.renderChip(t, "agent-cmdlog-button", "Commands", this.panelShown(), () => this.togglePanel(), "Toggle the Agent Commands panel"));
   }
 
   iconButton(t, id, label, tip, onClick) {
@@ -846,6 +887,7 @@ export default class CmdLog extends View {
 
   render(cx) {
     const t = theme();
+    if (this.isButton) return this.renderButton(t);
     return this.renderWindow(t);
   }
 }

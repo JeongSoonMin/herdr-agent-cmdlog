@@ -770,3 +770,53 @@ export function isModVisibleInLayout(root, mod) {
   walk(root, false);
   return found ?? true;
 }
+
+/**
+ * Path of nodes from the layout root down to the first block for `mod`
+ * (root … parent, block), or `null` when the mod is not mounted.
+ */
+export function findModBlockPath(root, mod) {
+  let found = null;
+  const walk = (node, path) => {
+    if (!node || typeof node !== "object" || found) return;
+    const here = [...path, node];
+    if (node.type === "block" && node.content?.mod === mod) {
+      found = here;
+      return;
+    }
+    for (const child of node.children ?? []) walk(child, here);
+  };
+  walk(root, []);
+  return found;
+}
+
+/**
+ * Commands to toggle the `mod` block found at `path` (see
+ * `findModBlockPath`), as `{command, args}` pairs to run in order, or `null`
+ * when there is no path or the block has no id to address. A block inside a
+ * `stack` toggles through its container (the stack's parent, e.g. the
+ * `panel` column): hide it when shown, otherwise select the child and show
+ * the container. A plain block is hidden/shown directly. Visibility uses the
+ * same rule as `isModVisibleInLayout`.
+ */
+export function planPanelToggle(path) {
+  if (!Array.isArray(path) || path.length === 0) return null;
+  const block = path[path.length - 1];
+  if (!block || typeof block.id !== "string" || !block.id) return null;
+  const parent = path.length > 1 ? path[path.length - 2] : null;
+  const hidden = path.some((n) => Boolean(n?.hidden));
+  const inStack = parent?.type === "stack" && Array.isArray(parent.children);
+  const visible = !hidden && (!inStack || typeof parent.active !== "string" || parent.active === block.id);
+  if (inStack) {
+    const containerId = path.length > 2 && typeof path[path.length - 3]?.id === "string" ? path[path.length - 3].id : parent.id;
+    return visible
+      ? [{ command: "layout.hide", args: { id: containerId } }]
+      : [
+          { command: "layout.select", args: { stack: parent.id, child: block.id } },
+          { command: "layout.show", args: { id: containerId } },
+        ];
+  }
+  return visible
+    ? [{ command: "layout.hide", args: { id: block.id } }]
+    : [{ command: "layout.show", args: { id: block.id } }];
+}

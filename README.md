@@ -10,7 +10,7 @@
 
 Ask your agent inside Herdr:
 
-> Read `~/.config/herdr-app/AGENTS.md`, then install this mod: copy `mods/agent-cmdlog/` from `https://github.com/JeongSoonMin/herdr-agent-cmdlog` into `~/.config/herdr-app/mods/`, mount it as a side panel block in your layout (the Files/Changes panel style), and verify with `herdr-app check`.
+> Read `~/.config/herdr-app/AGENTS.md`, then install this mod: copy `mods/agent-cmdlog/` from `https://github.com/JeongSoonMin/herdr-agent-cmdlog` into `~/.config/herdr-app/mods/`, mount it as a side panel block in your layout (the Files/Changes panel style), and verify with `herdr-app check`. If the current layout has no panel stack or its tab bar has no panel button of its own, add a `props: { "button": true }` block at the top (a `Commands` toggle pill) plus a `props: { "panel": true }` block in a panel stack beside the panes — clone shipped layouts first (`layout.clone`), never edit them in place.
 
 ## Manual Installation
 
@@ -28,6 +28,15 @@ Ask your agent inside Herdr:
    `props: { "panel": true }` renders the full history UI (search, terminal and source tabs, list, expandable rows) inside the panel, without the overlay window's chrome: no `×`/Esc close (the tab bar button toggles the panel), no floating background, no focus capture. *Show terminal* hides the panel first, then focuses the pane. Terminal-scope tabs, search and scrolling behave exactly as in the window. A block mounted without `panel` renders the same chrome-free UI; the prop only adds the `layout.hide` step to *Show terminal*.
 
    Without a layout block, the command palette entry (*Open agent command history*) still opens the same UI as a 760×640 window.
+
+   **Any layout — a `Commands` button that opens and closes it.** Tab bars are each layout's own mod, so no mod can inject a button into one it doesn't ship. Instead, mount the mod twice: once as a `button` block at the top, once as the `panel` block above. The button finds its panel block by `content.mod` (any block id, any container) and toggles it with `layout.select`/`layout.show`/`layout.hide`; with no panel block mounted it falls back to opening the window.
+
+   ```json
+   { "id": "commands-button", "type": "block", "content": { "mod": "agent-cmdlog", "props": { "button": true } }, "size": { "px": 32 } }
+   { "id": "commands", "type": "block", "content": { "mod": "agent-cmdlog", "props": { "panel": true } } }
+   ```
+
+   Put the `button` block in the same column as the tab-bar block, immediately above it (or as the first child of the root). Put the `panel` block in the layout's existing panel stack (`panel-body`, the Files/Changes stack) when there is one; otherwise create a column beside the panes holding a `stack` with the block as its only child, starting `hidden`. Shipped layouts (`main`, `terminals`, `win98`, …) are read-only — `layout.clone` them first and edit the clone. Layouts with `jesomi-tabs` need no button block: that tab bar already shows a `Commands` pill for any mounted `agent-cmdlog` block.
 3. Merge the repo's `keys.json` into `~/.config/herdr-app/keys.json` so `Cmd+Shift+C` (`Ctrl+Shift+C` on Windows) toggles the window open and closed without a tab-bar button. The palette entry covers keyboard access without it.
 4. Verify: `herdr-app check ~/.config/herdr-app/mods/agent-cmdlog`
 
